@@ -117,6 +117,22 @@ def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
     return "<SPACE>", f"[fallback parse] {text[:200]}", None
 
 
+def _extract_http_error(resp: httpx.Response) -> str:
+    try:
+        j = resp.json()
+        if isinstance(j, dict):
+            err = j.get("error")
+            if isinstance(err, dict):
+                return str(err.get("message") or err)
+            if err:
+                return str(err)
+            if j.get("message"):
+                return str(j["message"])
+    except Exception:
+        pass
+    return (resp.text or resp.reason_phrase or "Request failed").strip()[:300]
+
+
 class LLMClient:
     """Synchronous HTTP client for Flare / OpenAI-compat / Anthropic / Gemini."""
 
@@ -202,7 +218,9 @@ class LLMClient:
                 payload["reasoning_effort"] = "medium"
 
         resp = self.client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            detail = _extract_http_error(resp)
+            raise RuntimeError(f"HTTP {resp.status_code} ({self.spec.provider}): {detail}")
         data = resp.json()
 
         choice = data["choices"][0]["message"]
@@ -267,7 +285,9 @@ class LLMClient:
             payload["temperature"] = self.spec.temperature
 
         resp = self.client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            detail = _extract_http_error(resp)
+            raise RuntimeError(f"HTTP {resp.status_code} ({self.spec.provider}): {detail}")
         data = resp.json()
 
         texts, thinkings = [], []

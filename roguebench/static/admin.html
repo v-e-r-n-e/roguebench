@@ -851,7 +851,7 @@ function renderAllRuns() {
       <td>${esc(r.id)}</td>
       <td class="fg-white">${esc(GAME_SHORT[r.game] || r.game)}</td>
       <td><span class="fg-white">${esc(r.model_name)}</span> <span class="sub">${esc(r.provider)}</span></td>
-      <td>${statusWord(r.status)}</td>
+      <td>${statusWord(r.status)}${r.error_message ? `<div class="list-note err" style="padding:2px 0 0;white-space:normal;max-width:34ch;">${esc(r.error_message.split("\n")[0])}</div>` : ""}</td>
       <td class="num">${Number(r.normalized_score || 0).toFixed(1)}</td>
       <td class="num">${esc(r.steps)}/${esc(r.max_steps)}</td>
       <td>
