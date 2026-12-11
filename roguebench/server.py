@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from roguebench.backup import BackupManager, build_backup_archive, list_r2_backups, r2_configured
-from roguebench.config import RunConfig, load_custom_models
+from roguebench.config import RunConfig, key_proxy, load_custom_models
 from roguebench.games import ADAPTERS, list_adapters
 from roguebench.runner import RunManager
 from roguebench.storage import Storage
@@ -263,7 +263,7 @@ def admin_me(request: Request) -> dict:
     return {
         "authenticated": _is_admin_request(request),
         "admin_configured": bool(_admin_password()),
-        "venice_configured": bool(os.environ.get("VENICE_API_KEY", "").strip()),
+        "venice_configured": bool(key_proxy() or os.environ.get("VENICE_API_KEY", "").strip()),
     }
 
 
@@ -308,7 +308,12 @@ def admin_logout(response: Response) -> dict:
 @app.get("/api/admin/venice/models")
 def admin_venice_models(request: Request, refresh: bool = False) -> dict:
     _require_admin(request)
-    api_key = os.environ.get("VENICE_API_KEY", "").strip()
+    # Through the key proxy when it's configured, so the Venice key needn't be on this server.
+    proxy = key_proxy()
+    if proxy:
+        models_url, api_key = f"{proxy[0]}/llm/venice/models", proxy[1]
+    else:
+        models_url, api_key = "https://api.venice.ai/api/v1/models", os.environ.get("VENICE_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(status_code=400, detail="VENICE_API_KEY is not set on this server.")
 
@@ -319,7 +324,7 @@ def admin_venice_models(request: Request, refresh: bool = False) -> dict:
     try:
         with httpx.Client(timeout=15.0) as client:
             r = client.get(
-                "https://api.venice.ai/api/v1/models",
+                models_url,
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             r.raise_for_status()

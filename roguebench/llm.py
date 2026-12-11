@@ -188,12 +188,12 @@ class LLMClient:
         thinking: bool,
         max_tokens: int,
     ) -> tuple[str, str, int, int]:
-        url = self.spec.base_url.rstrip("/") + "/chat/completions"
+        url = self.spec.effective_base_url().rstrip("/") + "/chat/completions"
         api_key = self.spec.resolve_api_key()
         headers = {"Content-Type": "application/json"}
         if api_key and api_key != "not-needed":
             headers["Authorization"] = f"Bearer {api_key}"
-        if "openrouter.ai" in url:
+        if "openrouter.ai" in self.spec.base_url:
             headers["HTTP-Referer"] = "https://github.com/roguebench"
             headers["X-Title"] = "RogueBench"
 
@@ -209,7 +209,7 @@ class LLMClient:
         if self.spec.provider == "flare":
             payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
         # Venice AI: disable default chat system prompt injection so strict JSON protocol holds
-        elif self.spec.provider == "venice" or "venice.ai" in url:
+        elif self.spec.provider == "venice" or "venice.ai" in self.spec.base_url:
             payload["venice_parameters"] = {
                 "include_venice_system_prompt": False,
                 "strip_thinking_response": False,
@@ -246,7 +246,7 @@ class LLMClient:
         thinking: bool,
         max_tokens: int,
     ) -> tuple[str, str, int, int]:
-        url = self.spec.base_url.rstrip("/") + "/messages"
+        url = self.spec.effective_base_url().rstrip("/") + "/messages"
         api_key = self.spec.resolve_api_key()
         headers = {
             "Content-Type": "application/json",
@@ -279,10 +279,14 @@ class LLMClient:
             "messages": anth_msgs,
             "max_tokens": max_tokens,
         }
+        # Current Claude models reject `temperature` and fixed thinking budgets, and think
+        # adaptively by default. Effort sets how much: low keeps a game step quick and its
+        # thinking well inside max_tokens; medium gives the thinking presets more room.
         if thinking:
-            payload["thinking"] = {"type": "enabled", "budget_tokens": min(1024, max_tokens - 256)}
+            payload["thinking"] = {"type": "adaptive"}
+            payload["output_config"] = {"effort": "medium"}
         else:
-            payload["temperature"] = self.spec.temperature
+            payload["output_config"] = {"effort": "low"}
 
         resp = self.client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:

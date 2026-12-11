@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from roguebench.config import key_proxy
 from roguebench.storage import Storage
 
 
@@ -27,6 +28,9 @@ def _r2_config() -> tuple[str, str, str]:
 
 
 def r2_configured() -> bool:
+    # The key proxy writes to the bucket itself, so it needs no Cloudflare credentials here.
+    if key_proxy():
+        return True
     acct, token, bucket = _r2_config()
     return bool(acct and token and bucket)
 
@@ -111,6 +115,18 @@ def build_backup_archive(storage: Storage, out_path: Path) -> dict[str, Any]:
 
 
 def upload_to_r2(archive_path: Path, key: str) -> dict[str, Any]:
+    proxy = key_proxy()
+    if proxy:
+        data = archive_path.read_bytes()
+        with httpx.Client(timeout=180.0) as client:
+            resp = client.put(
+                f"{proxy[0]}/backups/{key}",
+                headers={"Authorization": f"Bearer {proxy[1]}", "Content-Type": "application/gzip"},
+                content=data,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
     acct, token, bucket = _r2_config()
     if not (acct and token and bucket):
         raise RuntimeError("Cloudflare R2 backup is not configured (set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN).")
@@ -134,15 +150,25 @@ def upload_to_r2(archive_path: Path, key: str) -> dict[str, Any]:
 
 
 def list_r2_backups(limit: int = 100) -> list[dict[str, Any]]:
+    proxy = key_proxy()
     acct, token, bucket = _r2_config()
-    if not (acct and token and bucket):
+    if proxy:
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.get(
+                f"{proxy[0]}/backups",
+                headers={"Authorization": f"Bearer {proxy[1]}"},
+                params={"limit": limit},
+            )
+            resp.raise_for_status()
+            objs = resp.json().get("objects") or []
+    elif acct and token and bucket:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects"
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {token}"}, params={"per_page": limit})
+            resp.raise_for_status()
+            objs = resp.json().get("result") or []
+    else:
         return []
-    url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects"
-    with httpx.Client(timeout=30.0) as client:
-        resp = client.get(url, headers={"Authorization": f"Bearer {token}"}, params={"per_page": limit})
-        resp.raise_for_status()
-        body = resp.json()
-        objs = body.get("result") or []
     items = [
         {
             "key": o.get("key", ""),
@@ -157,6 +183,12 @@ def list_r2_backups(limit: int = 100) -> list[dict[str, Any]]:
 
 
 def delete_r2_object(key: str) -> None:
+    proxy = key_proxy()
+    if proxy:
+        # The proxy refuses to delete recent snapshots; pruning just tries again next time.
+        with httpx.Client(timeout=30.0) as client:
+            client.delete(f"{proxy[0]}/backups/{key}", headers={"Authorization": f"Bearer {proxy[1]}"})
+        return
     acct, token, bucket = _r2_config()
     if not (acct and token and bucket):
         return
@@ -207,7 +239,7 @@ class BackupManager:
         acct, _, bucket = _r2_config()
         return {
             "r2_configured": r2_configured(),
-            "bucket": bucket if acct else "",
+            "bucket": f"{bucket} (via key proxy)" if key_proxy() else (bucket if acct else ""),
             "interval_hours": self.interval_hours,
             "keep_snapshots": self.keep_snapshots,
             "in_progress": self._in_progress,

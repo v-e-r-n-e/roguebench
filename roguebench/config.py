@@ -20,6 +20,26 @@ DEFAULT_LLMHUB_LITELLM_URL = os.environ.get(
     "LLMHUB_LITELLM_BASE_URL", "https://llm-hub.stonecat-avior.ts.net/v1"
 ).strip()
 
+# The key proxy (keyproxy/, a Cloudflare Worker) holds these providers' keys so this server
+# doesn't. With ROGUEBENCH_KEY_PROXY_URL and ROGUEBENCH_KEY_PROXY_TOKEN set, calls to these
+# providers go through it and the env vars below never need to be set on the server.
+KEY_PROXY_PROVIDERS: dict[str, tuple[str, str]] = {
+    # env var that would otherwise hold the key: (provider name in the proxy, upstream base URL)
+    "VENICE_API_KEY": ("venice", "https://api.venice.ai/api/v1"),
+    "OPENROUTER_API_KEY": ("openrouter", "https://openrouter.ai/api/v1"),
+    "OPENAI_API_KEY": ("openai", "https://api.openai.com/v1"),
+    "ANTHROPIC_API_KEY": ("anthropic", "https://api.anthropic.com/v1"),
+    "GEMINI_API_KEY": ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "FIREWORKS_API_KEY": ("fireworks", "https://api.fireworks.ai/inference/v1"),
+}
+
+
+def key_proxy() -> tuple[str, str] | None:
+    """(url, token) of the key proxy, or None when it isn't configured."""
+    url = os.environ.get("ROGUEBENCH_KEY_PROXY_URL", "").strip().rstrip("/")
+    token = os.environ.get("ROGUEBENCH_KEY_PROXY_TOKEN", "").strip()
+    return (url, token) if url and token else None
+
 
 @dataclass
 class ModelSpec:
@@ -35,7 +55,22 @@ class ModelSpec:
     temperature: float = 0.5
     max_tokens: int = 1024
 
+    def proxy_route(self) -> tuple[str, str] | None:
+        """(base URL, token) when this model's calls go through the key proxy."""
+        proxy = key_proxy()
+        entry = KEY_PROXY_PROVIDERS.get(self.api_key_env)
+        if not proxy or not entry or self.base_url.rstrip("/") != entry[1]:
+            return None
+        return f"{proxy[0]}/llm/{entry[0]}", proxy[1]
+
+    def effective_base_url(self) -> str:
+        route = self.proxy_route()
+        return route[0] if route else self.base_url
+
     def resolve_api_key(self) -> str:
+        route = self.proxy_route()
+        if route:
+            return route[1]
         if self.api_key_env:
             val = os.environ.get(self.api_key_env, "").strip()
             if val:
@@ -43,7 +78,9 @@ class ModelSpec:
         return self.api_key_default
 
     def to_public_dict(self) -> dict:
-        if self.api_key_env:
+        if self.proxy_route():
+            available = True
+        elif self.api_key_env:
             available = bool(self.base_url) and bool(os.environ.get(self.api_key_env, "").strip())
         else:
             available = bool(self.base_url)
@@ -146,7 +183,7 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         label="Anthropic Claude API",
         provider="anthropic",
         base_url="https://api.anthropic.com/v1",
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-5",
         api_key_env="ANTHROPIC_API_KEY",
         supports_vision=True,
         default_thinking=False,

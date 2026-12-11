@@ -168,3 +168,36 @@ def test_broadcast_encodes_each_event_once_for_all_viewers(tmp_path):
     assert isinstance(got_a, str) and got_a is got_b
     assert json.loads(got_a) == event
     assert "│@·#" in got_a  # sent as UTF-8, not \u escapes, same as send_json
+
+
+def test_key_proxy_routing(monkeypatch):
+    from dataclasses import replace
+
+    from roguebench.backup import r2_configured
+    from roguebench.config import MODEL_PRESETS
+
+    monkeypatch.setenv("OPENAI_API_KEY", "real-key-on-server")
+    for var in ("ROGUEBENCH_KEY_PROXY_URL", "ROGUEBENCH_KEY_PROXY_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    openai = MODEL_PRESETS["openai"]
+    assert openai.effective_base_url() == "https://api.openai.com/v1"
+    assert openai.resolve_api_key() == "real-key-on-server"
+
+    monkeypatch.setenv("ROGUEBENCH_KEY_PROXY_URL", "https://keys.example.dev/")
+    monkeypatch.setenv("ROGUEBENCH_KEY_PROXY_TOKEN", "proxy-token")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # Proxied providers use the proxy URL and its token, and count as available with no key set.
+    assert openai.effective_base_url() == "https://keys.example.dev/llm/openai"
+    assert openai.resolve_api_key() == "proxy-token"
+    assert openai.to_public_dict()["available"] is True
+    assert MODEL_PRESETS["anthropic"].effective_base_url() == "https://keys.example.dev/llm/anthropic"
+    # A custom endpoint is never sent the proxy token, and neither is a provider the proxy doesn't hold.
+    custom = replace(openai, base_url="https://my-own-endpoint.example/v1")
+    assert custom.effective_base_url() == "https://my-own-endpoint.example/v1"
+    assert custom.resolve_api_key() != "proxy-token"
+    hub = MODEL_PRESETS["llm-hub"]
+    assert hub.effective_base_url() == hub.base_url and hub.resolve_api_key() != "proxy-token"
+    # Backups go through the proxy too, with no Cloudflare credentials on the server.
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    assert r2_configured()

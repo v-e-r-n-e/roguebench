@@ -1,0 +1,19 @@
+{
+  "name": "roguebench-keys",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-15",
+  "workers_dev": true,
+  "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "roguebench-backups" }],
+  "durable_objects": { "bindings": [{ "name": "BUDGET", "class_name": "Budget" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Budget"] }],
+  "vars": {
+    // Model calls allowed per UTC day across all runs (about 40 full 250-step runs).
+    "DAILY_MODEL_CALL_LIMIT": "10000",
+    // Backup snapshots younger than this cannot be deleted through the proxy.
+    "MIN_DELETE_AGE_DAYS": "14",
+  },
+  // Secrets, set with `wrangler secret put NAME` and never stored in this repo:
+  //   PROXY_TOKEN (the one token RogueBench holds, at least 32 characters)
+  //   VENICE_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY,
+  //   GEMINI_API_KEY, FIREWORKS_API_KEY
+}
