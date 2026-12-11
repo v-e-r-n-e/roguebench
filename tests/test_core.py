@@ -10,6 +10,9 @@ def test_encode_keys():
     assert encode_keys("<ENTER>") == [b"\r"]
     assert encode_keys("<SPACE>g<CTRL-D>") == [b" ", b"g", b"\x04"]
     assert encode_keys("<UP><ESC>") == [b"\x1b[A", b"\x1b"]
+    assert encode_keys("<UP><DOWN><LEFT><RIGHT>", app_cursor_keys=True) == [
+        b"\x1bOA", b"\x1bOB", b"\x1bOD", b"\x1bOC",
+    ]
 
 
 def test_parse_agent_decision():

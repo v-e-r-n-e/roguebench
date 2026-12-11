@@ -44,14 +44,26 @@ SPECIAL_KEY_MAP: dict[str, bytes] = {
     "PGDN": b"\x1b[6~",
 }
 
+# xterm DECCKM / smkx (\x1b[?1h) application cursor key sequences expected by ncurses keypad()
+APP_CURSOR_KEY_MAP: dict[str, bytes] = {
+    "UP": b"\x1bOA",
+    "DOWN": b"\x1bOB",
+    "RIGHT": b"\x1bOC",
+    "LEFT": b"\x1bOD",
+    "HOME": b"\x1bOH",
+    "END": b"\x1bOF",
+}
+
 TOKEN_RE = re.compile(r"<([A-Za-z0-9_\-\+]+)>")
 
 
-def encode_keys(key_str: str) -> list[bytes]:
+def encode_keys(key_str: str, app_cursor_keys: bool = False) -> list[bytes]:
     """Parse an agent key string into a sequence of raw byte chunks.
 
     Supports symbolic tokens like <ENTER>, <ESC>, <SPACE>, <UP>, <CTRL-X>, <C-P>
     mixed with literal characters (e.g. 'hhj' or 'e<ENTER>').
+    When app_cursor_keys is True (DECCKM / smkx active), arrow/home/end keys emit
+    SS3 sequences (\\x1bOA..\\x1bOD) as required by xterm-256color terminfo.
     """
     if not key_str:
         return []
@@ -66,7 +78,9 @@ def encode_keys(key_str: str) -> list[bytes]:
                 else:
                     out.append(ch.encode("utf-8", errors="ignore"))
         tok = m.group(1).upper()
-        if tok in SPECIAL_KEY_MAP:
+        if app_cursor_keys and tok in APP_CURSOR_KEY_MAP:
+            out.append(APP_CURSOR_KEY_MAP[tok])
+        elif tok in SPECIAL_KEY_MAP:
             out.append(SPECIAL_KEY_MAP[tok])
         elif tok.startswith("CTRL-") or tok.startswith("C-"):
             letter = tok.split("-", 1)[1]
@@ -225,6 +239,8 @@ class PtyTerminal:
         self._start_ts = time.time()
         self._cast_fp = None
         self._raw_tail = bytearray()
+        self.app_cursor_keys = False
+        self._mode_scan_tail = b""
 
     def start(self) -> None:
         master_fd, slave_fd = pty.openpty()
@@ -330,6 +346,14 @@ class PtyTerminal:
 
     def _feed(self, data: bytes) -> None:
         self.stream.feed(data)
+        # Track xterm DECCKM (smkx \x1b[?1h / rmkx \x1b[?1l) for application cursor keys
+        scan = self._mode_scan_tail + data
+        last_on = scan.rfind(b"\x1b[?1h")
+        last_off = scan.rfind(b"\x1b[?1l")
+        if last_on != -1 or last_off != -1:
+            self.app_cursor_keys = last_on > last_off
+        self._mode_scan_tail = scan[-8:]
+
         self._raw_tail.extend(data)
         if len(self._raw_tail) > 32768:
             del self._raw_tail[:-16384]
@@ -349,7 +373,7 @@ class PtyTerminal:
             pass
 
     def send_keys(self, key_str: str, inter_key_delay: float = 0.035, settle: float = 0.14) -> bytes:
-        chunks = encode_keys(key_str)
+        chunks = encode_keys(key_str, app_cursor_keys=self.app_cursor_keys)
         collected = bytearray()
         for idx, chunk in enumerate(chunks):
             if not self.is_alive():
