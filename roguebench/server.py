@@ -213,6 +213,20 @@ def admin_page() -> HTMLResponse:
     return HTMLResponse((STATIC_DIR / "admin.html").read_text(encoding="utf-8"))
 
 
+# The link preview image and tab icon, drawn by scripts/make_social_card.py
+@app.get("/social-card.png", include_in_schema=False)
+def social_card() -> FileResponse:
+    return FileResponse(STATIC_DIR / "social-card.png", media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/favicon.png", include_in_schema=False)
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> FileResponse:
+    return FileResponse(STATIC_DIR / "favicon.png", media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.get("/api/meta")
 def get_meta(request: Request) -> dict:
     return {
