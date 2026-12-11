@@ -349,6 +349,26 @@
   .statusline .v.hp-low { color: var(--hi-red); }
   .statusline .v.score { color: var(--yellow); }
   .statusline .where { color: var(--white); }
+  .life-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 1ch;
+    padding: 8px 2ch 0;
+  }
+  .life-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5ch;
+    padding: 2px 1ch;
+    border: 0;
+    background: none;
+    color: var(--gray);
+    cursor: pointer;
+  }
+  .life-chip:hover { background: var(--dim); color: var(--white); }
+  .life-chip[aria-current="true"] { background: var(--cyan); color: var(--black); }
+  .life-chip[aria-current="true"] * { color: var(--black) !important; }
 
   .playback {
     display: flex;
@@ -775,6 +795,7 @@
     </button>
     <nav class="menu" aria-label="Primary">
       <button class="menu-item active" type="button" data-view="arena" aria-current="page"><span class="hk">A</span>rena</button>
+      <button class="menu-item" type="button" data-view="agents">A<span class="hk">g</span>ents</button>
       <button class="menu-item" type="button" data-view="leaderboard"><span class="hk">L</span>eaderboard</button>
       <button class="menu-item" type="button" data-view="history"><span class="hk">R</span>uns</button>
     </nav>
@@ -824,6 +845,7 @@
           </div>
 
           <div class="statusline" id="stageTelemetry"></div>
+          <div class="life-strip" id="stageLives" style="display:none;" aria-label="Agent lives"></div>
 
           <div class="playback">
             <button class="btn" type="button" id="btnPlay">► Play</button>
@@ -880,6 +902,46 @@
             <div class="summary-body panel-scroll" id="summaryBody"></div>
           </div>
         </aside>
+      </div>
+    </section>
+
+    <!-- AGENTS -->
+    <section class="view" id="view-agents" aria-label="Agents">
+      <div class="win double">
+        <h1 class="win-label">Agents</h1>
+        <div class="view-head">
+          <p class="prose">Each agent is a persistent player with one unbounded Markdown wiki carried across all of its lives. Life #1 is its zero-shot attempt; later lives show how well it learns from death.</p>
+          <div class="view-tools">
+            <span class="select-wrap">
+              <select id="agentsGameFilter" class="line-select" aria-label="Filter agents by game">
+                <option value="">All games</option>
+                <option value="adom">ADOM 3.3.3</option>
+                <option value="nethack">NetHack 3.6.7</option>
+                <option value="dcss">Dungeon Crawl Stone Soup</option>
+                <option value="brogue">Brogue CE</option>
+                <option value="angband">Angband 4.2.5</option>
+              </select>
+            </span>
+            <button class="btn" type="button" id="refreshAgentsBtn">Refresh</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Game</th>
+                <th>Model</th>
+                <th class="num">Lives</th>
+                <th class="num">Life #1</th>
+                <th class="num">Best</th>
+                <th class="num">Wiki</th>
+                <th>Progression (click a life to watch)</th>
+              </tr>
+            </thead>
+            <tbody id="agentsBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -1205,9 +1267,10 @@ function statusDot(st) {
 /* ── Views and the key bar ─────────────────────────────────────────── */
 
 const KEY_HINTS = {
-  arena: [["←→", "Step"], ["Space", "Play"], ["End", "Latest"], ["T", "Turns"], ["W", "Wiki"], ["S", "Summary"], ["F", "Full wiki"], ["1-9", "Switch run"], ["L", "Leaderboard"], ["R", "Runs"]],
-  leaderboard: [["Tab", "Move"], ["Enter", "Watch best run"], ["A", "Arena"], ["R", "Runs"]],
-  history: [["Tab", "Move"], ["Enter", "Replay run"], ["A", "Arena"], ["L", "Leaderboard"]],
+  arena: [["←→", "Step"], ["Space", "Play"], ["End", "Latest"], ["T", "Turns"], ["W", "Wiki"], ["S", "Summary"], ["F", "Full wiki"], ["1-9", "Switch run"], ["G", "Agents"], ["L", "Leaderboard"], ["R", "Runs"]],
+  agents: [["Tab", "Move"], ["Enter", "Watch agent"], ["A", "Arena"], ["L", "Leaderboard"], ["R", "Runs"]],
+  leaderboard: [["Tab", "Move"], ["Enter", "Watch best run"], ["A", "Arena"], ["G", "Agents"], ["R", "Runs"]],
+  history: [["Tab", "Move"], ["Enter", "Replay run"], ["A", "Arena"], ["G", "Agents"], ["L", "Leaderboard"]],
 };
 
 function renderKeyBar() {
@@ -1230,6 +1293,7 @@ function setTab(view, updateHash = true) {
   }
   renderKeyBar();
   if (view === "arena") requestAnimationFrame(() => { fitStageTerminal(); fitWallScreens(); sizeArena(); });
+  if (view === "agents") loadAgents();
   if (view === "leaderboard") loadLeaderboard();
   if (view === "history") loadRuns();
 }
@@ -1266,6 +1330,8 @@ async function init() {
   await loadRuns(initialHash);
   if (initialHash === "leaderboard") {
     setTab("leaderboard", false);
+  } else if (initialHash === "agents") {
+    setTab("agents", false);
   } else if (initialHash === "history" || initialHash === "runs") {
     setTab("history", false);
   } else if (initialHash.startsWith("run/")) {
@@ -1614,13 +1680,27 @@ function renderStage() {
     score: run.score, game_turns: run.game_turns, status_flags: [],
   };
 
-  $("stageTitle").textContent = `${run.model_name} playing ${GAME_LABELS[run.game] || run.game}`;
+  const lifeLabel = run.agent_id ? ` — Life #${run.attempt_num || 1}` : "";
+  $("stageTitle").textContent = `${run.model_name} playing ${GAME_LABELS[run.game] || run.game}${lifeLabel}`;
   $("stageStatus").innerHTML = `${statusDot(run.status)} ${statusWord(run.status)}`;
   const mode = [run.thinking ? "thinking on" : "thinking off"];
   if (run.vision) mode.push("vision");
   $("stageMode").textContent = mode.join(", ");
   $("btnCast").href = `/api/runs/${encodeURIComponent(run.id)}/cast`;
   $("btnCast").title = `Terminal recording of run ${run.id}`;
+
+  const livesEl = $("stageLives");
+  const prog = (run.agent && run.agent.progression) || [];
+  if (prog.length > 1) {
+    livesEl.style.display = "flex";
+    livesEl.innerHTML = `<span class="fg-dim">${escHtml(run.agent.name || "Agent")} lives:</span>` + prog.map(p =>
+      `<button type="button" class="life-chip" data-run-id="${escHtml(p.run_id)}"${p.run_id === run.id ? ' aria-current="true"' : ""} title="${escHtml(p.cause_of_death || p.status)}">` +
+      `${statusDot(p.status)} <span>#${escHtml(p.attempt_num)}</span> <span class="fg-yellow">${Number(p.score || 0).toFixed(1)}</span>` +
+      `</button>`
+    ).join("");
+  } else {
+    livesEl.style.display = "none";
+  }
 
   const isLive = LIVE_STATUSES.includes(run.status);
   $("btnLiveTail").style.display = isLive ? "" : "none";
@@ -1831,6 +1911,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (k === "a" || k === "A") { setTab("arena"); return; }
+  if (k === "g" || k === "G") { setTab("agents"); return; }
   if (k === "l" || k === "L") { setTab("leaderboard"); return; }
   if (k === "r" || k === "R") { setTab("history"); return; }
 
@@ -1946,6 +2027,40 @@ $("btnCloseWiki").onclick = () => closeWikiModal();
 $("wikiModalBackdrop").addEventListener("click", (e) => {
   if (e.target === $("wikiModalBackdrop")) closeWikiModal();
 });
+
+async function loadAgents() {
+  const gFilter = $("agentsGameFilter").value;
+  const qs = gFilter ? `?game=${encodeURIComponent(gFilter)}` : "";
+  const data = await fetchJson("/api/agents" + qs);
+  const agents = data.agents || [];
+  const tbody = $("agentsBody");
+  if (!agents.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="8">No persistent agents yet. Every new run creates or continues an agent with its own persistent wiki.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = agents.map(a => {
+    const mode = [a.thinking ? "thinking" : "no thinking", a.vision ? "vision" : ""].filter(Boolean).join(", ");
+    const watchId = a.active_run_id || a.latest_run_id || "";
+    const progHtml = (a.progression || []).map(p =>
+      `<button type="button" class="life-chip" data-run-id="${escHtml(p.run_id)}" title="Life #${escHtml(p.attempt_num)}: ${escHtml(p.status)}, Dlvl ${escHtml(p.depth)}, ${escHtml(p.steps)} steps${p.cause_of_death ? " — " + escHtml(p.cause_of_death) : ""}">` +
+      `${statusDot(p.status)} #${escHtml(p.attempt_num)} <span class="fg-yellow">${Number(p.score || 0).toFixed(1)}</span>` +
+      `</button>`
+    ).join("");
+    return `<tr>
+      <td><button type="button" class="btn btn-text fg-white" data-run-id="${escHtml(watchId)}">${escHtml(a.name)}</button><span class="sub block">${escHtml(a.id)}</span></td>
+      <td class="fg-white">${escHtml(GAME_SHORT[a.game] || a.game)}</td>
+      <td><span class="fg-white">${escHtml(a.model_name)}</span><span class="sub block">${escHtml(mode)}</span></td>
+      <td class="num">${escHtml(a.lives)}</td>
+      <td class="num">${Number(a.attempt1_score || 0).toFixed(1)}</td>
+      <td class="num"><span class="composite">${Number(a.best_score || 0).toFixed(1)}</span><span class="sub block">Dlvl ${escHtml(a.best_depth || 0)}</span></td>
+      <td class="num">${escHtml(a.wiki_pages || 0)}p</td>
+      <td style="white-space:normal;">${progHtml || '<span class="fg-dim">—</span>'}</td>
+    </tr>`;
+  }).join("");
+}
+
+$("refreshAgentsBtn").onclick = loadAgents;
+$("agentsGameFilter").onchange = loadAgents;
 
 $("refreshLbBtn").onclick = loadLeaderboard;
 $("refreshHistBtn").onclick = () => loadRuns();

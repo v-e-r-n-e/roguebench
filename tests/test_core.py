@@ -593,3 +593,96 @@ def test_screen_diff_and_index_pin_cap_and_500k_defaults(tmp_path):
     page = wiki.read_page("escaped")
     assert page is not None
     assert page[1] == "# Title\n- [[controls]]\n- literal `\\n` kept"
+
+
+def test_agent_model_persistent_wiki_postmortem_and_backup(tmp_path):
+    import json
+    import tarfile
+
+    from roguebench.backup import build_backup_archive
+    from roguebench.config import RunConfig
+    from roguebench.games import GameStats
+    from roguebench.runner import RunManager, reflect_on_life
+    from roguebench.storage import Storage
+    from roguebench.wiki import AgentWiki
+
+    storage = Storage(tmp_path / "data")
+    mgr = RunManager(storage)
+    cfg = RunConfig(game="adom", model_preset="llm-hub", agent_name="DwarfScholar", auto_next_life=True, max_lives=5)
+    agent = mgr.create_agent(cfg)
+    aid = agent["id"]
+    assert agent["name"] == "DwarfScholar"
+    assert agent["auto_next_life"] == 1
+    assert agent["max_lives"] == 5
+
+    # Life 1 & Life 2 share the exact same Agent wiki directory
+    assert storage.next_attempt_num(aid) == 1
+    storage.create_run({
+        "id": "adom-life-1", "agent_id": aid, "attempt_num": 1,
+        "game": "adom", "game_version": "3.3.3", "model_preset": "llm-hub",
+        "model_name": "DeepSeek-V4.1-Flash", "provider": "flare",
+        "status": "dead", "steps": 80, "max_steps": 250,
+        "normalized_score": 12.5, "max_depth": 1, "xp_level": 2,
+        "cause_of_death": "killed by a kobold",
+    })
+    assert storage.next_attempt_num(aid) == 2
+    storage.create_run({
+        "id": "adom-life-2", "agent_id": aid, "attempt_num": 2,
+        "game": "adom", "game_version": "3.3.3", "model_preset": "llm-hub",
+        "model_name": "DeepSeek-V4.1-Flash", "provider": "flare",
+        "status": "dead", "steps": 140, "max_steps": 250,
+        "normalized_score": 34.0, "max_depth": 3, "xp_level": 4,
+    })
+
+    wdir1 = storage.wiki_base_dir("adom-life-1")
+    wdir2 = storage.wiki_base_dir("adom-life-2")
+    assert wdir1 == wdir2 == storage.agent_dir(aid)
+
+    wiki = AgentWiki(wdir1)
+    wiki.write_page("index", "# DwarfScholar Wiki\n- [[lessons]]")
+
+    class _FakeLLM:
+        def complete_raw(self, system_prompt, messages, enable_thinking=False, max_tokens=2048):
+            return (
+                json.dumps({
+                    "thought": "Kobolds hit hard at level 1; heal before engaging.",
+                    "wiki": {"append": {"lessons": "- Life #1: don't fight kobolds at low HP"}},
+                }),
+                300,
+                80,
+            )
+
+    refl = reflect_on_life(
+        llm=_FakeLLM(),
+        wiki=wiki,
+        final_stats=GameStats(depth=1, xp_level=2, score=150, alive=False, cause_of_death="killed by a kobold"),
+        final_status="dead",
+        attempt_num=1,
+        step=80,
+        final_snap=None,
+    )
+    assert refl["ok"] is True
+    assert "lessons" in refl["wiki"]["appended"]
+    assert "don't fight kobolds" in wiki.read_page("lessons")[1]
+
+    # Enriched agent reports progression across lives + wiki page count
+    loaded = storage.get_agent(aid)
+    assert loaded["lives"] == 2
+    assert loaded["attempt1_score"] == 12.5
+    assert loaded["best_score"] == 34.0
+    assert loaded["best_depth"] == 3
+    assert loaded["wiki_pages"] == 2
+    assert [p["attempt_num"] for p in loaded["progression"]] == [1, 2]
+
+    # R2 backup archive includes persistent Agent wiki pages
+    archive = tmp_path / "backup.tar.gz"
+    build_backup_archive(storage, archive)
+    with tarfile.open(archive, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert f"agents/{aid}/wiki/index.md" in names
+    assert f"agents/{aid}/wiki/lessons.md" in names
+
+    # Deleting agent cleans up its runs and directory
+    assert storage.delete_agent(aid) is True
+    assert storage.get_agent(aid) is None
+    assert storage.get_run("adom-life-1") is None

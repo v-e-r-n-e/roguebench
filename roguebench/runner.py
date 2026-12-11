@@ -164,6 +164,73 @@ Respond with STRICT JSON ONLY:
 Omit "wiki" (or unused subkeys) if no wiki update is needed.
 """
 
+POSTMORTEM_SYSTEM_PROMPT = """
+Your current life in this roguelike just ended. Before starting your next life, update your persistent Markdown wiki with what you learned:
+- What worked well (confirmed controls, menus, survival tactics, routes, items)
+- What ended this life and how to avoid or handle it better next time
+- Any updates to your wiki structure (respecting pages you already created).
+
+Respond with STRICT JSON ONLY:
+{
+  "thought": "1-3 concise sentences reflecting on how this life ended and what you will do differently next life.",
+  "wiki": {
+    "write": {"index": "..."},
+    "append": {"journal": "- Life #N postmortem: ..."},
+    "delete": []
+  }
+}
+Each key in "write"/"append" MUST be the real page name (never "page_name" or "content"). Omit unused subkeys.
+"""
+
+
+def reflect_on_life(
+    llm: LLMClient,
+    wiki: AgentWiki,
+    final_stats: GameStats,
+    final_status: str,
+    attempt_num: int,
+    step: int,
+    final_snap: ScreenSnapshot | None,
+) -> dict[str, Any]:
+    """Give the agent one postmortem reflection turn to consolidate lessons into its wiki."""
+    summary_lines = [
+        f"LIFE #{attempt_num} ENDED — OUTCOME: {final_status.upper()}",
+        f"Steps: {step} | Depth: {final_stats.depth} | XP Level: {final_stats.xp_level or 1} | "
+        f"Game turns: {final_stats.game_turns} | Score: {final_stats.score} | Location: {final_stats.location or 'unknown'}",
+    ]
+    if final_stats.cause_of_death:
+        summary_lines.append(f"Cause of death: {final_stats.cause_of_death}")
+    prompt_parts = ["\n".join(summary_lines), wiki.build_prompt_context()]
+    if final_snap is not None:
+        prompt_parts.append(final_snap.to_llm_observation())
+
+    try:
+        raw, p_tok, c_tok = llm.complete_raw(
+            system_prompt=POSTMORTEM_SYSTEM_PROMPT.strip(),
+            messages=[{"role": "user", "content": "\n\n".join(prompt_parts)}],
+            enable_thinking=False,
+            max_tokens=2048,
+        )
+        obj = parse_json_object(raw)
+        if obj is None:
+            return {"ok": False, "thought": "", "wiki": {}, "prompt_tokens": p_tok, "completion_tokens": c_tok}
+        thought = str(obj.get("thought") or "").strip()
+        ops = _extract_wiki_ops(obj)
+        wres: dict[str, Any] = {"written": [], "appended": [], "deleted": []}
+        if ops:
+            safe_ops = {k: ops[k] for k in ("write", "append", "delete") if k in ops}
+            if safe_ops:
+                wres = wiki.apply_ops(safe_ops)
+        return {
+            "ok": True,
+            "thought": thought,
+            "wiki": wres,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+        }
+    except Exception:
+        return {"ok": False, "thought": "", "wiki": {}, "prompt_tokens": 0, "completion_tokens": 0}
+
 
 def _summarize_screen_diff(before: ScreenSnapshot, after: ScreenSnapshot) -> str:
     """Compact, 100% generic terminal diff between two snapshots for turn history."""
@@ -288,6 +355,8 @@ def compact_history(
 class LiveRunHandle:
     run_id: str
     config: RunConfig
+    agent_id: str | None = None
+    attempt_num: int = 1
     resume: bool = False
     stop_event: threading.Event = field(default_factory=threading.Event)
     suspend_event: threading.Event = field(default_factory=threading.Event)
@@ -412,17 +481,122 @@ class RunManager:
         run_dir = self.storage.run_dir(run_id)
         return adapter.has_save_file(run_dir)
 
+    def create_agent(self, config: RunConfig) -> dict:
+        """Create a persistent Agent entity that owns a lifelong wiki across attempts/lives."""
+        adapter = get_adapter(config.game)
+        model = config.resolve_model()
+        slug = "".join(ch if ch.isalnum() else "-" for ch in model.model.lower()).strip("-")[:18] or "model"
+        agent_id = f"agt-{adapter.id}-{slug}-{uuid.uuid4().hex[:4]}"
+        mode_tag = " ".join(
+            p for p in ("think" if model.default_thinking else "", "vision" if config.vision else "") if p
+        )
+        default_name = f"{model.model}" + (f" ({mode_tag})" if mode_tag else "")
+        name = (config.agent_name or "").strip() or default_name
+
+        cfg_payload = {
+            "game": config.game,
+            "model_preset": config.model_preset,
+            "model": model.model,
+            "model_override": config.model_override,
+            "provider": model.provider,
+            "provider_override": config.provider_override,
+            "base_url": model.base_url,
+            "base_url_override": config.base_url_override,
+            "thinking": model.default_thinking,
+            "vision": config.vision,
+            "max_steps": config.max_steps,
+            "seed": config.seed,
+            "character_name": config.character_name,
+            "step_delay_ms": config.step_delay_ms,
+            "history_window": config.history_window,
+            "compact_every_turns": config.compact_every_turns,
+            "compact_keep_recent": config.compact_keep_recent,
+            "compact_token_threshold": config.compact_token_threshold,
+            "extra": config.extra,
+        }
+        self.storage.create_agent(
+            {
+                "id": agent_id,
+                "name": name,
+                "game": adapter.id,
+                "model_preset": config.model_preset,
+                "model_name": model.model,
+                "provider": model.provider,
+                "thinking": int(model.default_thinking),
+                "vision": int(config.vision),
+                "auto_next_life": int(bool(config.auto_next_life)),
+                "max_lives": max(0, int(config.max_lives or 0)),
+                "config_json": json.dumps(cfg_payload),
+            }
+        )
+        return self.storage.get_agent(agent_id) or {"id": agent_id, "name": name}
+
+    def start_agent_life(
+        self,
+        agent_id: str,
+        max_steps: int | None = None,
+        seed: int | None = None,
+    ) -> str:
+        """Start the next life (attempt) for an existing persistent Agent."""
+        agent = self.storage.get_agent(agent_id)
+        if not agent:
+            raise RuntimeError(f"Agent '{agent_id}' not found.")
+        if agent.get("active_run_id"):
+            active_h = self.get_handle(agent["active_run_id"])
+            if active_h and active_h.thread and active_h.thread.is_alive():
+                raise RuntimeError(f"Agent '{agent_id}' already has an active life ({agent['active_run_id']}).")
+
+        raw_cfg = {}
+        try:
+            raw_cfg = json.loads(agent.get("config_json") or "{}")
+        except Exception:
+            pass
+
+        cfg = RunConfig(
+            game=agent["game"],
+            model_preset=agent.get("model_preset") or raw_cfg.get("model_preset") or "llm-hub",
+            model_override=raw_cfg.get("model_override") or agent.get("model_name"),
+            base_url_override=raw_cfg.get("base_url_override"),
+            provider_override=raw_cfg.get("provider_override"),
+            enable_thinking=bool(agent.get("thinking")),
+            vision=bool(agent.get("vision")),
+            max_steps=max_steps if max_steps is not None else int(raw_cfg.get("max_steps") or 250),
+            seed=seed if seed is not None else raw_cfg.get("seed"),
+            character_name=raw_cfg.get("character_name") or "RogueBot",
+            step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
+            history_window=int(raw_cfg.get("history_window") or 16),
+            agent_id=agent_id,
+            agent_name=agent.get("name"),
+            auto_next_life=bool(agent.get("auto_next_life")),
+            max_lives=int(agent.get("max_lives") or 0),
+            extra=raw_cfg.get("extra") or {},
+        )
+        return self.start_run(cfg)
+
     def start_run(self, config: RunConfig) -> str:
         adapter = get_adapter(config.game)
         if not adapter.is_installed():
             raise RuntimeError(f"Game '{adapter.id}' is not installed on this host.")
 
+        # Every run belongs to a persistent Agent (create one automatically if none specified)
+        agent_id = config.agent_id
+        if agent_id:
+            if not self.storage.get_agent(agent_id):
+                raise RuntimeError(f"Agent '{agent_id}' not found.")
+        else:
+            agent = self.create_agent(config)
+            agent_id = agent["id"]
+            config.agent_id = agent_id
+
+        attempt_num = self.storage.next_attempt_num(agent_id)
         model = config.resolve_model()
         run_id = f"{adapter.id}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
 
         self.storage.create_run(
             {
                 "id": run_id,
+                "agent_id": agent_id,
+                "attempt_num": attempt_num,
                 "suite_id": config.suite_id,
                 "game": adapter.id,
                 "game_version": adapter.version,
@@ -437,6 +611,8 @@ class RunManager:
                 "config_json": json.dumps(
                     {
                         "game": config.game,
+                        "agent_id": agent_id,
+                        "attempt_num": attempt_num,
                         "model_preset": config.model_preset,
                         "model": model.model,
                         "model_override": config.model_override,
@@ -458,8 +634,15 @@ class RunManager:
                 ),
             }
         )
+        self.storage.update_agent(agent_id)
 
-        handle = LiveRunHandle(run_id=run_id, config=config, resume=False)
+        handle = LiveRunHandle(
+            run_id=run_id,
+            config=config,
+            agent_id=agent_id,
+            attempt_num=attempt_num,
+            resume=False,
+        )
         t = threading.Thread(target=self._run_worker, args=(handle,), name=f"run-{run_id}", daemon=True)
         handle.thread = t
         with self._lock:
@@ -509,6 +692,7 @@ class RunManager:
             character_name=raw_cfg.get("character_name") or "RogueBot",
             step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
             history_window=int(raw_cfg.get("history_window") or 16),
+            agent_id=row.get("agent_id"),
             suite_id=row.get("suite_id"),
             extra=raw_cfg.get("extra") or {},
         )
@@ -520,7 +704,13 @@ class RunManager:
             finished_at=None,
             error_message="",
         )
-        handle = LiveRunHandle(run_id=run_id, config=cfg, resume=True)
+        handle = LiveRunHandle(
+            run_id=run_id,
+            config=cfg,
+            agent_id=row.get("agent_id"),
+            attempt_num=int(row.get("attempt_num") or 1),
+            resume=True,
+        )
         t = threading.Thread(target=self._run_worker, args=(handle,), name=f"run-{run_id}", daemon=True)
         handle.thread = t
         with self._lock:
@@ -554,9 +744,13 @@ class RunManager:
         vision: bool = False,
         max_steps: int = 250,
         seed: int | None = 42,
+        agent_name: str | None = None,
+        auto_next_life: bool = False,
+        max_lives: int = 0,
     ) -> dict:
         suite_id = f"suite-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
         run_ids: list[str] = []
+        agent_ids: list[str] = []
         errors: dict[str, str] = {}
         for g in games:
             try:
@@ -570,13 +764,18 @@ class RunManager:
                     vision=vision,
                     max_steps=max_steps,
                     seed=seed,
+                    agent_name=agent_name,
+                    auto_next_life=auto_next_life,
+                    max_lives=max_lives,
                     suite_id=suite_id,
                 )
                 rid = self.start_run(cfg)
                 run_ids.append(rid)
+                if cfg.agent_id:
+                    agent_ids.append(cfg.agent_id)
             except Exception as exc:
                 errors[g] = str(exc)
-        return {"suite_id": suite_id, "run_ids": run_ids, "errors": errors}
+        return {"suite_id": suite_id, "run_ids": run_ids, "agent_ids": agent_ids, "errors": errors}
 
     def stop_run(self, run_id: str) -> bool:
         h = self.get_handle(run_id)
@@ -681,7 +880,7 @@ class RunManager:
             self.storage.update_run(run_id, status="running")
             self.broadcast({"type": "run_status", "run_id": run_id, "status": "running"})
 
-            wiki = AgentWiki(run_dir)
+            wiki = AgentWiki(self.storage.wiki_base_dir(run_id, handle.agent_id))
 
             # Restore agent state from checkpoint if resuming
             if ckpt:
@@ -861,9 +1060,13 @@ class RunManager:
                         )
 
                 # Build user observation for this turn
-                obs_parts = [
-                    f"STEP {step}/{cfg.max_steps} | LAST ACTION: {last_action_summary}",
-                ]
+                step_hdr = f"STEP {step}/{cfg.max_steps} | LAST ACTION: {last_action_summary}"
+                if handle.attempt_num > 1:
+                    step_hdr = (
+                        f"AGENT LIFE #{handle.attempt_num} (your persistent wiki from earlier lives is below) | "
+                        + step_hdr
+                    )
+                obs_parts = [step_hdr]
                 if compacted_summary:
                     obs_parts.append(f"EPISODE SUMMARY SO FAR (auto-compacted earlier turns):\n{compacted_summary}")
                 obs_parts.append(wiki.build_prompt_context(opened_pages, missing_pages))
@@ -1086,6 +1289,50 @@ class RunManager:
             else:
                 final_status = "completed"
 
+            # Give the agent one postmortem reflection turn to update its persistent wiki on death/win
+            if final_status in ("dead", "won") and not handle.stop_event.is_set() and llm is not None:
+                try:
+                    final_snap = term.snapshot() if term is not None else snap
+                    refl = reflect_on_life(
+                        llm=llm,
+                        wiki=wiki,
+                        final_stats=final_stats,
+                        final_status=final_status,
+                        attempt_num=handle.attempt_num,
+                        step=current_step,
+                        final_snap=final_snap,
+                    )
+                    total_prompt_tok += int(refl.get("prompt_tokens") or 0)
+                    total_comp_tok += int(refl.get("completion_tokens") or 0)
+                    if refl.get("ok"):
+                        wmap = refl.get("wiki") or {}
+                        agent_notes = wiki.render_ui_snapshot()
+                        wa = None
+                        if wmap.get("written") or wmap.get("appended") or wmap.get("deleted"):
+                            wa = {
+                                "written": wmap.get("written", []),
+                                "appended": wmap.get("appended", []),
+                                "deleted": wmap.get("deleted", []),
+                                "read": [],
+                                "postmortem": True,
+                            }
+                        self._emit_step(
+                            handle=handle,
+                            step=current_step,
+                            snap=final_snap,
+                            stats=final_stats,
+                            thought=f"[Postmortem] {refl.get('thought') or 'Updated wiki with lessons from this life.'}",
+                            reasoning="",
+                            keys="",
+                            notes=agent_notes,
+                            latency_ms=0,
+                            tok_per_s=0.0,
+                            source="agent",
+                            wiki_activity=wa,
+                        )
+                except Exception:
+                    pass
+
             handle.status = final_status
             self.storage.update_run(
                 run_id,
@@ -1102,11 +1349,17 @@ class RunManager:
                 location=final_stats.location,
                 cause_of_death=final_stats.cause_of_death,
                 won=int(final_stats.won),
+                prompt_tokens=total_prompt_tok,
+                completion_tokens=total_comp_tok,
             )
+            if handle.agent_id:
+                self.storage.update_agent(handle.agent_id)
             self.broadcast(
                 {
                     "type": "run_finished",
                     "run_id": run_id,
+                    "agent_id": handle.agent_id,
+                    "attempt_num": handle.attempt_num,
                     "status": final_status,
                     "stats": final_stats.to_dict(),
                     "normalized_score": final_norm,
@@ -1117,6 +1370,22 @@ class RunManager:
                     self.on_run_finished(run_id, final_status)
                 except Exception:
                     pass
+
+            # Optional auto-respawn: if the agent died and auto_next_life is enabled within budget
+            if final_status == "dead" and handle.agent_id and not handle.stop_event.is_set():
+                agent = self.storage.get_agent(handle.agent_id)
+                if agent and agent.get("auto_next_life"):
+                    ml = int(agent.get("max_lives") or 0)
+                    if ml == 0 or handle.attempt_num < ml:
+                        aid = handle.agent_id
+
+                        def _spawn_next() -> None:
+                            try:
+                                self.start_agent_life(aid)
+                            except Exception:
+                                pass
+
+                        threading.Timer(1.5, _spawn_next).start()
 
         except Exception as exc:
             handle.status = "error"
@@ -1152,6 +1421,8 @@ class RunManager:
         event = {
             "type": "step",
             "run_id": handle.run_id,
+            "agent_id": handle.agent_id,
+            "attempt_num": handle.attempt_num,
             "game": handle.config.game,
             "step": step,
             "ts": round(time.time(), 3),

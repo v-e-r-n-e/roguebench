@@ -159,6 +159,10 @@ class StartRunRequest(BaseModel):
     seed: int | None = None
     character_name: str = "RogueBot"
     step_delay_ms: int = 60
+    agent_id: str | None = None
+    agent_name: str | None = None
+    auto_next_life: bool = False
+    max_lives: int = 0
     extra: dict[str, Any] = {}
 
 
@@ -172,6 +176,20 @@ class LaunchSuiteRequest(BaseModel):
     vision: bool = False
     max_steps: int = 250
     seed: int | None = 42
+    agent_name: str | None = None
+    auto_next_life: bool = False
+    max_lives: int = 0
+
+
+class NextLifeRequest(BaseModel):
+    max_steps: int | None = None
+    seed: int | None = None
+
+
+class AgentSettingsRequest(BaseModel):
+    name: str | None = None
+    auto_next_life: bool | None = None
+    max_lives: int | None = None
 
 
 class ManualKeysRequest(BaseModel):
@@ -207,6 +225,31 @@ def get_meta(request: Request) -> dict:
     }
 
 
+@app.get("/api/agents")
+def get_agents(game: str | None = None, limit: int = 100) -> dict:
+    return {"agents": storage.list_agents(game=game, limit=limit)}
+
+
+@app.get("/api/agents/{agent_id}")
+def get_agent(agent_id: str) -> dict:
+    agent = storage.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    runs = storage.list_agent_runs(agent_id)
+    for r in runs:
+        r["resumable"] = manager.is_resumable(r["id"])
+    return {"agent": agent, "runs": runs}
+
+
+@app.get("/api/agents/{agent_id}/wiki")
+def get_agent_wiki(agent_id: str) -> dict:
+    agent = storage.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    wiki = AgentWiki(storage.agent_dir(agent_id))
+    return {"agent_id": agent_id, "agent_name": agent["name"], "pages": wiki.export_all()}
+
+
 @app.get("/api/runs")
 def get_runs(game: str | None = None, model: str | None = None, limit: int = 100) -> dict:
     runs = storage.list_runs(game=game, model=model, limit=limit)
@@ -227,6 +270,8 @@ def get_run(run_id: str) -> dict:
     if h and h.last_frame:
         run["last_frame"] = h.last_frame
     run["resumable"] = manager.is_resumable(run_id)
+    if run.get("agent_id"):
+        run["agent"] = storage.get_agent(run["agent_id"])
     return run
 
 
@@ -235,6 +280,8 @@ def get_run_trace(run_id: str, offset: int = 0, limit: int = 2000) -> dict:
     run = storage.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    if run.get("agent_id"):
+        run["agent"] = storage.get_agent(run["agent_id"])
     trace = storage.load_trace(run_id, offset=offset, limit=limit)
     return {"run": run, "trace": trace}
 
@@ -253,7 +300,7 @@ def get_run_wiki(run_id: str) -> dict:
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     run_dir = storage.run_dir(run_id)
-    wiki = AgentWiki(run_dir)
+    wiki = AgentWiki(storage.wiki_base_dir(run_id, run.get("agent_id")))
     compactions: list[dict] = []
     clog = run_dir / "compaction_log.jsonl"
     if clog.exists():
@@ -273,6 +320,8 @@ def get_run_wiki(run_id: str) -> dict:
             pass
     return {
         "run_id": run_id,
+        "agent_id": run.get("agent_id"),
+        "attempt_num": int(run.get("attempt_num") or 1),
         "pages": wiki.export_all(),
         "compactions": compactions,
         "compacted_summary": compacted_summary,
@@ -432,12 +481,57 @@ def create_run(req: StartRunRequest, request: Request) -> dict:
             seed=req.seed,
             character_name=req.character_name or "RogueBot",
             step_delay_ms=max(0, min(2000, req.step_delay_ms)),
+            agent_id=req.agent_id or None,
+            agent_name=req.agent_name or None,
+            auto_next_life=req.auto_next_life,
+            max_lives=max(0, min(100, req.max_lives)),
             extra=req.extra,
         )
         run_id = manager.start_run(cfg)
-        return {"run_id": run_id, "run": storage.get_run(run_id)}
+        run = storage.get_run(run_id)
+        return {"run_id": run_id, "agent_id": run.get("agent_id") if run else cfg.agent_id, "run": run}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/agents/{agent_id}/next-life")
+def start_agent_next_life(agent_id: str, request: Request, req: NextLifeRequest | None = None) -> dict:
+    _require_admin(request)
+    try:
+        ms = max(1, min(5000, req.max_steps)) if (req and req.max_steps is not None) else None
+        sd = req.seed if req else None
+        run_id = manager.start_agent_life(agent_id, max_steps=ms, seed=sd)
+        return {"run_id": run_id, "agent_id": agent_id, "run": storage.get_run(run_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/agents/{agent_id}/settings")
+def update_agent_settings(agent_id: str, req: AgentSettingsRequest, request: Request) -> dict:
+    _require_admin(request)
+    if not storage.get_agent(agent_id):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    fields: dict[str, Any] = {}
+    if req.name is not None and req.name.strip():
+        fields["name"] = req.name.strip()[:80]
+    if req.auto_next_life is not None:
+        fields["auto_next_life"] = int(bool(req.auto_next_life))
+    if req.max_lives is not None:
+        fields["max_lives"] = max(0, min(100, req.max_lives))
+    storage.update_agent(agent_id, **fields)
+    return {"agent": storage.get_agent(agent_id)}
+
+
+@app.delete("/api/agents/{agent_id}")
+def delete_agent(agent_id: str, request: Request) -> dict:
+    _require_admin(request)
+    for r in storage.list_agent_runs(agent_id):
+        manager.stop_run(r["id"])
+    ok = storage.delete_agent(agent_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    backups.mark_dirty()
+    return {"deleted": True, "agent_id": agent_id}
 
 
 @app.post("/api/suites")
@@ -456,6 +550,9 @@ def create_suite(req: LaunchSuiteRequest, request: Request) -> dict:
         vision=req.vision,
         max_steps=max(1, min(5000, req.max_steps)),
         seed=req.seed,
+        agent_name=req.agent_name or None,
+        auto_next_life=req.auto_next_life,
+        max_lives=max(0, min(100, req.max_lives)),
     )
 
 

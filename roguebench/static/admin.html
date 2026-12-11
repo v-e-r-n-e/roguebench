@@ -486,10 +486,26 @@
             </div>
           </div>
 
+          <div class="fields">
+            <div class="field">
+              <label for="agentNameInput">Agent name (optional)</label>
+              <input id="agentNameInput" class="line-input" spellcheck="false" placeholder="Auto (model + mode)" />
+            </div>
+            <div class="field">
+              <label for="maxLivesInput">Max lives (0 = unlimited)</label>
+              <input id="maxLivesInput" class="line-input" type="number" value="0" min="0" max="100" />
+            </div>
+          </div>
+
           <label class="check">
             <input type="checkbox" id="visionChk" />
             <span class="box" aria-hidden="true"></span>
             <span>Send a screenshot each turn (vision models)</span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="autoLifeChk" />
+            <span class="box" aria-hidden="true"></span>
+            <span>Auto-start next life on death (same agent &amp; wiki)</span>
           </label>
 
           <div class="form-foot">
@@ -508,6 +524,32 @@
           </div>
         </section>
       </div>
+
+      <!-- Persistent Agents -->
+      <section class="win" style="margin-bottom:24px;">
+        <h2 class="win-label">Agents</h2>
+        <span class="win-label right" id="agentCount"></span>
+        <p class="prose win-intro">Each agent owns one persistent wiki across lives. Start a new life to let an agent keep learning from its previous deaths, or toggle auto-respawn.</p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Game</th>
+                <th>Model</th>
+                <th class="num">Lives</th>
+                <th class="num">Life #1 &rarr; Best</th>
+                <th class="num">Wiki</th>
+                <th>Auto-respawn</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="agentsBody">
+              <tr><td colspan="8" class="empty-note">Loading agents...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <!-- Storage backups (Cloudflare R2) -->
       <section class="win" style="margin-bottom:24px;">
@@ -579,6 +621,7 @@ const LIVE_STATUSES = ["starting", "running", "paused"];
 let meta = null;
 let veniceModels = [];
 let allRuns = [];
+let allAgents = [];
 let pollTimer = null;
 
 const $ = (id) => document.getElementById(id);
@@ -768,6 +811,9 @@ $("launchBtn").onclick = async () => {
     vision: $("visionChk").checked,
     max_steps: Number($("stepsInput").value || 250),
     seed: $("seedInput").value ? Number($("seedInput").value) : null,
+    agent_name: $("agentNameInput").value.trim() || null,
+    auto_next_life: $("autoLifeChk").checked,
+    max_lives: Number($("maxLivesInput").value || 0),
   };
   try {
     if (games.length === 1) {
@@ -792,13 +838,51 @@ $("launchBtn").onclick = async () => {
 };
 
 async function refreshRuns() {
-  const data = await api("/api/runs?limit=150");
-  allRuns = data.runs || [];
+  const [runsData, agentsData] = await Promise.all([
+    api("/api/runs?limit=150"),
+    api("/api/agents?limit=100"),
+  ]);
+  allRuns = runsData.runs || [];
+  allAgents = agentsData.agents || [];
   renderActiveRuns();
+  renderAgents();
   renderAllRuns();
   const live = allRuns.filter(r => LIVE_STATUSES.includes(r.status)).length;
   $("keyBar").innerHTML =
-    `<span>${live} active</span><span>${allRuns.length} recorded</span><span>Refreshes every 4 seconds</span>`;
+    `<span>${live} active</span><span>${allAgents.length} agents</span><span>${allRuns.length} lives</span><span>Refreshes every 4 seconds</span>`;
+}
+
+function renderAgents() {
+  $("agentCount").textContent = `${allAgents.length} agents`;
+  const tbody = $("agentsBody");
+  if (!allAgents.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-note">No persistent agents yet. Starting a run above creates one automatically.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = allAgents.map(a => {
+    const mode = [a.thinking ? "think" : "", a.vision ? "vision" : ""].filter(Boolean).join(", ");
+    const autoOn = Boolean(a.auto_next_life);
+    const maxL = a.max_lives ? ` (max ${a.max_lives})` : "";
+    const watchId = a.active_run_id || a.latest_run_id;
+    return `<tr>
+      <td><span class="fg-white">${esc(a.name)}</span><div class="sub">${esc(a.id)}</div></td>
+      <td class="fg-white">${esc(GAME_SHORT[a.game] || a.game)}</td>
+      <td><span class="fg-white">${esc(a.model_name)}</span>${mode ? ` <span class="sub">${esc(mode)}</span>` : ""}</td>
+      <td class="num">${esc(a.lives)}</td>
+      <td class="num">${Number(a.attempt1_score || 0).toFixed(1)} &rarr; <span class="fg-white">${Number(a.best_score || 0).toFixed(1)}</span></td>
+      <td class="num">${esc(a.wiki_pages || 0)}p</td>
+      <td>
+        <button class="btn btn-text" type="button" data-action="toggle-auto" data-id="${esc(a.id)}" data-auto="${autoOn ? "1" : "0"}">${autoOn ? "On" + esc(maxL) : "Off"}</button>
+      </td>
+      <td>
+        <div class="row-actions">
+          ${watchId ? `<a class="btn btn-text" href="/#run/${encodeURIComponent(watchId)}">Watch</a>` : ""}
+          ${a.active_run_id ? `<span class="st-running">Playing</span>` : `<button class="btn btn-text" type="button" data-action="next-life" data-id="${esc(a.id)}">Next life</button>`}
+          <button class="btn btn-text danger" type="button" data-action="delete-agent" data-id="${esc(a.id)}">Delete</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join("");
 }
 
 function renderActiveRuns() {
@@ -819,6 +903,7 @@ function renderActiveRuns() {
         <div class="active-who">
           <span class="fg-white"><span class="st-${esc(r.status)}" aria-hidden="true">●</span> ${esc(GAME_SHORT[r.game] || r.game)}</span>
           <span>${esc(r.model_name)}</span>
+          ${r.agent_id ? `<span class="sub">Life #${esc(r.attempt_num || 1)}</span>` : ""}
           <span>step ${esc(r.steps)}/${esc(r.max_steps)}</span>
         </div>
         <div class="active-actions">
@@ -849,7 +934,7 @@ function renderAllRuns() {
   }
   tbody.innerHTML = allRuns.map(r => `
     <tr>
-      <td>${esc(r.id)}</td>
+      <td>${esc(r.id)}${r.agent_id ? ` <span class="sub">#${esc(r.attempt_num || 1)}</span>` : ""}</td>
       <td class="fg-white">${esc(GAME_SHORT[r.game] || r.game)}</td>
       <td><span class="fg-white">${esc(r.model_name)}</span> <span class="sub">${esc(r.provider)}</span></td>
       <td>${statusWord(r.status)}${r.error_message ? `<div class="list-note err" style="padding:2px 0 0;white-space:normal;max-width:34ch;">${esc(r.error_message.split("\n")[0])}</div>` : ""}</td>
@@ -901,6 +986,30 @@ document.addEventListener("click", async (e) => {
     } catch (ex) {
       alert(ex.message);
     }
+  } else if (action === "next-life") {
+    try {
+      const res = await api(`/api/agents/${encodeURIComponent(id)}/next-life`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      showMsg($("launchMsg"), "ok", `Started Life #${esc(res.run?.attempt_num || "?")} (${esc(res.run_id)}). <a href="/#run/${encodeURIComponent(res.run_id)}">Watch live</a>`);
+      await refreshRuns();
+    } catch (ex) {
+      alert(ex.message);
+    }
+  } else if (action === "toggle-auto") {
+    const nextVal = btn.dataset.auto !== "1";
+    await api(`/api/agents/${encodeURIComponent(id)}/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_next_life: nextVal }),
+    });
+    await refreshRuns();
+  } else if (action === "delete-agent") {
+    if (!confirm(`Delete agent ${id}, its persistent wiki, and ALL its lives permanently?`)) return;
+    await api(`/api/agents/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await refreshRuns();
   } else if (action === "delete") {
     if (!confirm(`Delete run ${id} and its recording permanently?`)) return;
     await api(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" });

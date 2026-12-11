@@ -110,6 +110,20 @@ def build_backup_archive(storage: Storage, out_path: Path) -> dict[str, Any]:
                             rel = p.relative_to(run_dir)
                             included_files.append((p, f"runs/{rid}/{rel.as_posix()}"))
 
+        # Persistent Agent wikis (data/agents/<agent_id>/wiki/**/*.md)
+        agents_root = storage.agents_dir
+        if agents_root.exists():
+            for agent_dir in sorted(agents_root.iterdir()):
+                if not agent_dir.is_dir():
+                    continue
+                aid = agent_dir.name
+                wiki_root = agent_dir / "wiki"
+                if wiki_root.is_dir():
+                    for p in sorted(wiki_root.rglob("*.md")):
+                        if p.is_file() and not p.is_symlink():
+                            rel = p.relative_to(agent_dir)
+                            included_files.append((p, f"agents/{aid}/{rel.as_posix()}"))
+
         manifest = {
             "version": 1,
             "created_at": time.time(),

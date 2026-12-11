@@ -257,6 +257,10 @@ class RunConfig:
     compact_every_turns: int = 0  # 0 = disabled (strictly token-threshold driven)
     compact_keep_recent: int = 32
     compact_token_threshold: int = 500_000
+    agent_id: str | None = None
+    agent_name: str | None = None
+    auto_next_life: bool = False
+    max_lives: int = 0  # 0 = unlimited when auto_next_life is True
     suite_id: str | None = None
     extra: dict = field(default_factory=dict)
 

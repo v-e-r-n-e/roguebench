@@ -13,8 +13,26 @@ from roguebench.config import DATA_DIR
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    game TEXT NOT NULL,
+    model_preset TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    thinking INTEGER NOT NULL DEFAULT 0,
+    vision INTEGER NOT NULL DEFAULT 0,
+    auto_next_life INTEGER NOT NULL DEFAULT 0,
+    max_lives INTEGER NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
+    agent_id TEXT,
+    attempt_num INTEGER NOT NULL DEFAULT 1,
     suite_id TEXT,
     game TEXT NOT NULL,
     game_version TEXT NOT NULL,
@@ -52,6 +70,7 @@ CREATE TABLE IF NOT EXISTS runs (
 
 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_model_game ON runs(model_name, game);
+CREATE INDEX IF NOT EXISTS idx_agents_created ON agents(created_at DESC);
 """
 
 
@@ -60,6 +79,8 @@ class Storage:
         self.data_dir = data_dir or DATA_DIR
         self.runs_dir = self.data_dir / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.agents_dir = self.data_dir / "agents"
+        self.agents_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "roguebench.db"
         self._lock = threading.Lock()
         self._init_db()
@@ -73,6 +94,13 @@ class Storage:
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight migrations for existing databases created before Agent support
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "agent_id" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN agent_id TEXT")
+            if "attempt_num" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN attempt_num INTEGER NOT NULL DEFAULT 1")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_agent ON runs(agent_id, attempt_num)")
             # Mark any orphaned 'running' runs from a prior crash as stopped
             conn.execute(
                 "UPDATE runs SET status='stopped', updated_at=? WHERE status IN ('starting', 'running', 'paused')",
@@ -83,6 +111,135 @@ class Storage:
         p = self.runs_dir / run_id
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    def agent_dir(self, agent_id: str) -> Path:
+        p = self.agents_dir / agent_id
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def wiki_base_dir(self, run_id: str, agent_id: str | None = None) -> Path:
+        """Return the directory that owns wiki/ for a run (the Agent dir if linked, else run dir)."""
+        if agent_id:
+            return self.agent_dir(agent_id)
+        row = self.get_run(run_id)
+        if row and row.get("agent_id"):
+            return self.agent_dir(row["agent_id"])
+        return self.run_dir(run_id)
+
+    def create_agent(self, row: dict[str, Any]) -> None:
+        now = time.time()
+        row.setdefault("created_at", now)
+        row.setdefault("updated_at", now)
+        cols = list(row.keys())
+        placeholders = ",".join("?" for _ in cols)
+        sql = f"INSERT INTO agents ({','.join(cols)}) VALUES ({placeholders})"
+        with self._lock, self._connect() as conn:
+            conn.execute(sql, [row[c] for c in cols])
+        self.agent_dir(row["id"])
+
+    def update_agent(self, agent_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = time.time()
+        assignments = ", ".join(f"{k}=?" for k in fields)
+        values = list(fields.values()) + [agent_id]
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE agents SET {assignments} WHERE id=?", values)
+
+    def _enrich_agent(self, conn: sqlite3.Connection, agent: dict[str, Any]) -> dict[str, Any]:
+        aid = agent["id"]
+        runs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM runs WHERE agent_id=? ORDER BY attempt_num ASC, created_at ASC",
+                (aid,),
+            ).fetchall()
+        ]
+        active = next((r for r in runs if r["status"] in ("starting", "running", "paused")), None)
+        latest = runs[-1] if runs else None
+        best = max(runs, key=lambda r: (r["normalized_score"], r["score"], r["max_depth"], r["game_turns"])) if runs else None
+        first = runs[0] if runs else None
+        wiki_dir = self.agents_dir / aid / "wiki"
+        wiki_pages = sum(1 for p in wiki_dir.rglob("*.md") if p.is_file()) if wiki_dir.is_dir() else 0
+        agent["lives"] = len(runs)
+        agent["active_run_id"] = active["id"] if active else None
+        agent["latest_run_id"] = latest["id"] if latest else None
+        agent["latest_status"] = latest["status"] if latest else "idle"
+        agent["attempt1_score"] = round(float(first["normalized_score"]), 1) if first else 0.0
+        agent["best_score"] = round(float(best["normalized_score"]), 1) if best else 0.0
+        agent["best_depth"] = int(best["max_depth"]) if best else 0
+        agent["best_xl"] = int(best["xp_level"]) if best else 1
+        agent["best_run_id"] = best["id"] if best else None
+        agent["wins"] = sum(1 for r in runs if r["won"])
+        agent["total_steps"] = sum(int(r["steps"] or 0) for r in runs)
+        agent["wiki_pages"] = wiki_pages
+        agent["progression"] = [
+            {
+                "run_id": r["id"],
+                "attempt_num": int(r.get("attempt_num") or (idx + 1)),
+                "status": r["status"],
+                "score": round(float(r["normalized_score"] or 0.0), 1),
+                "depth": int(r["max_depth"] or 0),
+                "xp_level": int(r["xp_level"] or 1),
+                "steps": int(r["steps"] or 0),
+                "cause_of_death": r.get("cause_of_death") or "",
+            }
+            for idx, r in enumerate(runs)
+        ]
+        return agent
+
+    def get_agent(self, agent_id: str) -> dict | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                return None
+            return self._enrich_agent(conn, dict(row))
+
+    def list_agents(self, game: str | None = None, limit: int = 100) -> list[dict]:
+        clauses = []
+        params: list[Any] = []
+        if game:
+            clauses.append("game=?")
+            params.append(game)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM agents {where} ORDER BY updated_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._enrich_agent(conn, dict(r)) for r in rows]
+
+    def list_agent_runs(self, agent_id: str) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE agent_id=? ORDER BY attempt_num ASC, created_at ASC",
+                (agent_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def next_attempt_num(self, agent_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(attempt_num), 0) FROM runs WHERE agent_id=?",
+                (agent_id,),
+            ).fetchone()
+            return int(row[0] or 0) + 1
+
+    def delete_agent(self, agent_id: str) -> bool:
+        import shutil
+
+        with self._lock, self._connect() as conn:
+            run_ids = [r[0] for r in conn.execute("SELECT id FROM runs WHERE agent_id=?", (agent_id,)).fetchall()]
+            conn.execute("DELETE FROM runs WHERE agent_id=?", (agent_id,))
+            cur = conn.execute("DELETE FROM agents WHERE id=?", (agent_id,))
+            deleted = cur.rowcount > 0
+        for rid in run_ids:
+            rdir = self.runs_dir / rid
+            if rdir.exists():
+                shutil.rmtree(rdir, ignore_errors=True)
+        adir = self.agents_dir / agent_id
+        if adir.exists():
+            shutil.rmtree(adir, ignore_errors=True)
+        return deleted
 
     def trace_path(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "trace.jsonl"
