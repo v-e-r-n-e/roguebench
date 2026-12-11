@@ -2,7 +2,7 @@
 
 from roguebench.games import get_adapter
 from roguebench.llm import parse_agent_decision
-from roguebench.pty_term import ScreenSnapshot, encode_keys
+from roguebench.pty_term import PtyTerminal, ScreenSnapshot, encode_keys, find_hotkeys
 
 
 def test_encode_keys():
@@ -98,3 +98,36 @@ def test_angband_hud_parser():
     st = ang.parse_screen(_snap(lines, 80, 24))
     assert st.hp == 20 and st.max_hp == 24
     assert st.xp_level == 2 and st.gold == 210 and st.depth == 2
+
+
+def test_find_hotkeys_adom_title():
+    # ADOM 3.3.3 draws the menu letters bold: '--- [P]lay the Game --- [C]redits ---'
+    spans = [
+        {"t": "                       ---", "fg": "brown"},
+        {"t": " P", "fg": "brown", "b": 1},
+        {"t": "lay the Game ---", "fg": "brown"},
+        {"t": " C", "fg": "brown", "b": 1},
+        {"t": "redits --- ", "fg": "brown"},
+    ]
+    assert find_hotkeys(spans) == [("P", "Play the Game"), ("C", "Credits")]
+
+
+def test_find_hotkeys_mid_word_and_ignores_map_and_numbers():
+    assert find_hotkeys([{"t": "  E"}, {"t": "x", "b": 1}, {"t": "it"}]) == [("x", "Exit")]
+    # Monsters on a map and coloured HUD numbers are not hotkeys.
+    assert find_hotkeys([{"t": "|...."}, {"t": "d", "fg": "red"}, {"t": "...@..|"}]) == []
+    assert find_hotkeys([{"t": "HP:"}, {"t": "15", "fg": "green"}, {"t": "(18) Pw:2(2)"}]) == []
+    assert find_hotkeys([{"t": "Health: "}, {"t": "23/28", "fg": "green"}]) == []
+
+
+def test_observation_lists_hotkeys_from_terminal_output():
+    term = PtyTerminal(["true"], cols=80, rows=25)
+    term._feed(
+        b"\x1b[24;24H\x1b[33m---\x1b[1m P\x1b[0;33mlay the Game ---"
+        b"\x1b[1m C\x1b[0;33mredits ---\x1b[0m"
+    )
+    obs = term.snapshot().to_llm_observation()
+    assert "--- Play the Game --- Credits ---" in obs
+    assert "MENU HOTKEYS" in obs
+    assert "P = Play the Game" in obs and "C = Credits" in obs
+

@@ -107,6 +107,7 @@ class ScreenSnapshot:
     screen_hash: str
     color_hints: list[str] = field(default_factory=list)
     highlighted_lines: list[str] = field(default_factory=list)
+    hotkeys: list[str] = field(default_factory=list)  # e.g. "P = Play the Game"
 
     @property
     def text(self) -> str:
@@ -121,6 +122,12 @@ class ScreenSnapshot:
         else:
             parts.extend(self.lines)
         parts.append("```")
+        if self.hotkeys:
+            # Plain text drops the bright/coloured letter that marks a menu option's key.
+            parts.append(
+                "MENU HOTKEYS (letters highlighted on screen; press the letter to choose): "
+                + ", ".join(self.hotkeys)
+            )
         if self.highlighted_lines:
             parts.append("HIGHLIGHTED/SELECTED: " + " | ".join(self.highlighted_lines[:6]))
         if self.color_hints:
@@ -136,6 +143,54 @@ class ScreenSnapshot:
             "rows_rich": self.rich_rows,
             "hash": self.screen_hash,
         }
+
+
+_LABEL_END_RE = re.compile(r"\s{2,}|\s*-{2,}|\s*[|\])]")
+_PLAIN_FG = ("", "default", "white")
+
+
+def _stands_out(sp: dict, neighbour: dict) -> bool:
+    """True when `sp` is the emphasised side of a style change: bold, inverse or coloured
+    where the neighbouring text is plain."""
+    if sp.get("b") and not neighbour.get("b"):
+        return True
+    if sp.get("r") and not neighbour.get("r"):
+        return True
+    fg = sp.get("fg") or ""
+    return fg not in _PLAIN_FG and (neighbour.get("fg") or "") in _PLAIN_FG
+
+
+def find_hotkeys(spans: list[dict]) -> list[tuple[str, str]]:
+    """Find menu hotkeys drawn as a highlighted letter inside a word.
+
+    ADOM's title shows '--- Play the Game ---' with a bright 'P'; in plain text that
+    cue disappears. A styled span counts as a hotkey when it holds one or two letters
+    or digits that touch a letter in the neighbouring span with no space between, so
+    map glyphs (surrounded by floor/walls) and coloured numbers are ignored.
+    Returns (key, label) pairs, e.g. ('P', 'Play the Game').
+    """
+    texts = [sp.get("t", "") for sp in spans]
+    line = "".join(texts)
+    found: list[tuple[str, str]] = []
+    pos = 0
+    for i, t in enumerate(texts):
+        start = pos
+        pos += len(t)
+        core = t.strip()
+        if not (1 <= len(core) <= 2 and core.isalnum()):
+            continue
+        nxt = texts[i + 1] if i + 1 < len(texts) else ""
+        prv = texts[i - 1] if i > 0 else ""
+        touches_right = t[-1:].isalnum() and nxt[:1].isalpha() and _stands_out(spans[i], spans[i + 1])
+        touches_left = t[:1].isalnum() and prv[-1:].isalpha() and _stands_out(spans[i], spans[i - 1])
+        if not (touches_right or touches_left):
+            continue
+        word_start = start + (len(t) - len(t.lstrip()))
+        while word_start > 0 and line[word_start - 1].isalpha():
+            word_start -= 1
+        label = _LABEL_END_RE.split(line[word_start:], maxsplit=1)[0].strip()[:32]
+        found.append((core, label))
+    return found
 
 
 def _norm_color(c: str | None) -> str:
@@ -315,6 +370,7 @@ class PtyTerminal:
         rich_rows: list[list[dict]] = []
         color_hints: list[str] = []
         highlighted_lines: list[str] = []
+        hotkeys: list[str] = []
 
         # Track interesting colored glyphs (skip plain walls/spaces/text rows)
         seen_colored: dict[tuple[str, str], list[tuple[int, int]]] = {}
@@ -387,6 +443,10 @@ class PtyTerminal:
             line_str = "".join(chars).rstrip()
             lines.append(line_str)
             rich_rows.append(spans)
+            for key, label in find_hotkeys(spans):
+                entry = f"{key} = {label}" if label and label != key else key
+                if entry not in hotkeys and len(hotkeys) < 16:
+                    hotkeys.append(entry)
             if rev_chars:
                 hl = "".join(rev_chars).strip()
                 if hl and len(hl) >= 2:
@@ -415,6 +475,7 @@ class PtyTerminal:
             screen_hash=digest,
             color_hints=color_hints,
             highlighted_lines=highlighted_lines,
+            hotkeys=hotkeys,
         )
 
     def close(self) -> None:

@@ -31,6 +31,7 @@ KEYSTROKE RULES:
 - Use symbolic tokens for special keys: <ENTER>, <SPACE>, <ESC>, <TAB>, <BS>, <UP>, <DOWN>, <LEFT>, <RIGHT>, <CTRL-D>, <F1>-<F7>.
 - Prefer 1 keystroke per turn (or a short 2-3 key menu/command sequence like 'el' or 'g<ENTER>' when certain). Never send long blind movement chains.
 - ALWAYS check the top/bottom lines for '--More--', '[more]', '(y/n)', or direction prompts and answer them directly!
+- Menus mark each option's key with a highlighted letter. Plain text hides the highlight, so the observation lists them under MENU HOTKEYS (e.g. 'P = Play the Game'): send exactly that letter, matching its case.
 - If the system tells you the screen has not changed, do NOT repeat the same key — inspect prompts, cursor position, or try a different direction/command.
 """
 
@@ -72,8 +73,9 @@ class LiveRunHandle:
 class RunManager:
     """Manages active and historical runs and broadcasts live frames to WebSocket subscribers."""
 
-    def __init__(self, storage: Storage) -> None:
+    def __init__(self, storage: Storage, on_run_finished=None) -> None:
         self.storage = storage
+        self.on_run_finished = on_run_finished
         self._handles: dict[str, LiveRunHandle] = {}
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -282,6 +284,8 @@ class RunManager:
             last_hash = ""
             same_hash_streak = 0
             stuck_steps = 0
+            # Keys sent while this exact screen stayed unchanged, so the model stops cycling them.
+            no_effect_keys: list[str] = []
             total_prompt_tok = 0
             total_comp_tok = 0
             latencies: list[int] = []
@@ -334,6 +338,7 @@ class RunManager:
                     stats = adapter.parse_screen(snap, prev_stats)
                     prev_stats = stats
                     last_action_summary = f"Human sent keys: {manual!r}"
+                    no_effect_keys = []
                     self._emit_step(
                         handle, step, snap, stats, "Manual human input", "", manual, agent_notes, 0, 0.0, "human"
                     )
@@ -369,7 +374,14 @@ class RunManager:
                     )
                 if agent_notes:
                     obs_parts.append(f"YOUR SAVED NOTES:\n{agent_notes}")
-                if same_hash_streak >= 2:
+                if no_effect_keys:
+                    tried = ", ".join(repr(k) for k in no_effect_keys)
+                    obs_parts.append(
+                        f"WARNING: These keys did NOTHING on this exact screen: {tried}. "
+                        "Do not send any of them again here. Read the screen for the key it actually asks for "
+                        "(see MENU HOTKEYS below if present) and send a different key."
+                    )
+                elif same_hash_streak >= 2:
                     obs_parts.append(
                         f"WARNING: Screen has been IDENTICAL for {same_hash_streak} consecutive turns! "
                         "Do NOT repeat the same key. Check for [more]/(y/n)/menu prompts, cursor position, or pick another direction/key."
@@ -432,7 +444,13 @@ class RunManager:
                 post_snap = term.snapshot()
                 post_stats = adapter.parse_screen(post_snap, prev_stats)
                 prev_stats = post_stats
-                last_action_summary = f"Sent keys {keys_to_send!r}"
+                if post_snap.screen_hash == snap.screen_hash:
+                    if keys_to_send not in no_effect_keys:
+                        no_effect_keys.append(keys_to_send)
+                    last_action_summary = f"Sent keys {keys_to_send!r}; the screen did not change"
+                else:
+                    no_effect_keys = []
+                    last_action_summary = f"Sent keys {keys_to_send!r}"
 
                 norm = adapter.normalized_score(post_stats)
                 self._emit_step(
@@ -513,6 +531,11 @@ class RunManager:
                     "normalized_score": final_norm,
                 }
             )
+            if self.on_run_finished:
+                try:
+                    self.on_run_finished(run_id, final_status)
+                except Exception:
+                    pass
 
         except Exception as exc:
             handle.status = "error"

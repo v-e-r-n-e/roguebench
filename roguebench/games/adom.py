@@ -70,7 +70,8 @@ class AdomAdapter(GameAdapter):
 GOAL: Create a character, survive, explore Drakalor Chain & dungeons (Terinyo village, Puppy Cave, Carpenter's dungeon, Small Cave, Caverns of Chaos), gain XP/levels/gear, and push as deep as possible without dying.
 
 MENU & CHARACTER CREATION TIPS:
-- Title screen: press 'g' to Generate a new character (or follow on-screen keys).
+- Title screen: the bottom line reads '--- Play the Game --- Credits ---'. Press P to play. <ENTER> and 'g' do nothing there.
+- From then on, menus mark each choice's key with a highlighted letter, listed under MENU HOTKEYS. Press the letter shown.
 - Press <SPACE> or <ENTER> whenever you see [more] / (more) / press any key prompts!
 - During character creation, you can pick quick options (e.g. 'r' for random or pick a sturdy race/class like Dwarf/Orc/High Elf + Fighter/Paladin/Barbarian/Archer), accept attributes, and enter a short name + <ENTER>.
 - If asked about tutorial/hints or star sign, follow the prompt letters shown on screen.
