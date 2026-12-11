@@ -15,6 +15,16 @@ def test_encode_keys():
     ]
 
 
+def test_pyte_rep_sequence():
+    from roguebench.pty_term import _RepByteStream, _RepScreen
+
+    scr = _RepScreen(40, 5)
+    stream = _RepByteStream(scr)
+    stream.feed(b"-\x1b[9b|\r\n| \x1b[8b|")
+    assert scr.display[0].rstrip() == "----------|"
+    assert scr.display[1].rstrip() == "|         |"
+
+
 def test_parse_agent_decision():
     k, t, n = parse_agent_decision('```json\n{"thought":"Move east","keys":"l","notes":"stairs at (10,5)"}\n```')
     assert k == "l"

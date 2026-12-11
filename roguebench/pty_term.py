@@ -213,6 +213,32 @@ def _norm_color(c: str | None) -> str:
     return str(c)
 
 
+class _RepScreen(pyte.Screen):
+    """pyte.Screen with ECMA-48 REP (CSI Ps b — repeat preceding character) support.
+
+    ncurses on Linux (xterm-256color terminfo) emits `rep=%p1%c\\E[%p2%{1}%-%db`
+    extensively for repeated walls, floor dots, spaces, and box borders. Stock
+    pyte 0.8.2 ignores CSI `b`, which collapses horizontal runs and misaligns UI boxes.
+    """
+
+    def __init__(self, columns: int, lines: int) -> None:
+        super().__init__(columns, lines)
+        self._last_char: str = " "
+
+    def draw(self, data: str) -> None:
+        if data:
+            self._last_char = data[-1]
+        super().draw(data)
+
+    def repeat_last_char(self, count: int = 1) -> None:
+        n = max(1, count or 1)
+        super().draw(self._last_char * n)
+
+
+class _RepByteStream(pyte.ByteStream):
+    csi = dict(pyte.Stream.csi, b="repeat_last_char")
+
+
 class PtyTerminal:
     """Manages a single terminal roguelike process inside a sized PTY with pyte emulation."""
 
@@ -234,8 +260,8 @@ class PtyTerminal:
 
         self.master_fd: int | None = None
         self.proc: subprocess.Popen | None = None
-        self.screen = pyte.Screen(cols, rows)
-        self.stream = pyte.ByteStream(self.screen)
+        self.screen = _RepScreen(cols, rows)
+        self.stream = _RepByteStream(self.screen)
         self._start_ts = time.time()
         self._cast_fp = None
         self._raw_tail = bytearray()

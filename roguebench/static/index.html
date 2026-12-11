@@ -309,11 +309,11 @@
 
   .term-viewport {
     overflow-x: auto;
-    display: flex;
-    justify-content: center;
+    width: 100%;
   }
   .term-pre {
-    margin: 0;
+    margin: 0 auto;
+    width: fit-content;
     font-family: var(--font);
     font-size: 16px;
     line-height: 1;
@@ -910,8 +910,32 @@ function fitStageTerminal() {
   if (!vp.clientWidth) return;
   const cols = Number(pre.dataset.cols || 80);
   const rows = Number(pre.dataset.rows || 24);
+  const availW = vp.clientWidth;
   const availH = Math.max(16 * rows, window.innerHeight - 280);
-  pre.style.fontSize = fitScreenFont(cols, rows, vp.clientWidth, availH) + "px";
+  let px = fitScreenFont(cols, rows, availW, availH);
+  pre.style.fontSize = px + "px";
+  // Verify against actual rendered glyph width (guards against subpixel rounding or fallback fonts)
+  if (pre.scrollWidth > availW && px > 5) {
+    for (const step of [24, 16]) {
+      if (step < px) {
+        pre.style.fontSize = step + "px";
+        px = step;
+        if (pre.scrollWidth <= availW) return;
+      }
+    }
+    if (pre.scrollWidth > availW) {
+      const ratio = availW / pre.scrollWidth;
+      px = Math.max(5, Math.floor(px * ratio * 2) / 2);
+      pre.style.fontSize = px + "px";
+    }
+  }
+}
+
+if (document.fonts && document.fonts.ready) {
+  document.fonts.ready.then(() => {
+    fitStageTerminal();
+    fitWallScreens();
+  });
 }
 
 function fitWallScreens() {
