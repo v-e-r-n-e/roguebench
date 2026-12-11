@@ -36,11 +36,12 @@ def test_persistent_scratchpad_merge_and_checkpoint(tmp_path):
         save_scratchpad_files,
     )
 
-    k, t, n, patch = parse_agent_decision_full(
+    k, t, n, patch, wiki_ops = parse_agent_decision_full(
         '{"thought":"Entering village","keys":">","scratchpad":{"goals":"Talk to elder","controls":"4/6/8/2 move"}}'
     )
     assert k == ">"
     assert patch == {"goals": "Talk to elder", "controls": "4/6/8/2 move"}
+    assert wiki_ops is None
 
     sp = merge_scratchpad({}, patch, n)
     sp = merge_scratchpad(sp, {"map": "Terinyo at (72,5)"}, None)
@@ -248,3 +249,142 @@ def test_key_proxy_routing(monkeypatch):
     # Backups go through the proxy too, with no Cloudflare credentials on the server.
     monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
     assert r2_configured()
+
+
+def test_agent_wiki_unbounded_and_safe(tmp_path):
+    from roguebench.llm import parse_agent_decision_full
+    from roguebench.wiki import AgentWiki, normalize_page_name
+
+    # Traversal segments are stripped safely inside wiki/
+    assert normalize_page_name("../../etc/passwd") == "etc/passwd.md"
+    assert normalize_page_name("places/terinyo.md") == "places/terinyo.md"
+    assert normalize_page_name("   /.. / ") is None
+
+    wiki = AgentWiki(tmp_path)
+    huge_body = "# Deep Lore\n" + ("entry line with details\n" * 2500)  # >50 KB, unbounded
+    res = wiki.apply_ops(
+        {
+            "write": {
+                "index": "# Map\nSee [[places/terinyo]] and [[lore]]",
+                "places/terinyo": "# Terinyo\nElder is north.",
+                "lore": huge_body,
+            },
+            "append": {"places/terinyo": "- Shop is west."},
+            "read": ["places/terinyo", "does-not-exist"],
+        }
+    )
+    assert set(res["written"]) == {"index", "places/terinyo", "lore"}
+    assert res["appended"] == ["places/terinyo"]
+    assert "Shop is west." in res["opened"]["places/terinyo"]
+    assert res["missing"] == ["does-not-exist"]
+
+    # Verify unbounded storage (exact byte length preserved)
+    lore = wiki.read_page("lore")
+    assert lore is not None and lore[1] == huge_body
+
+    # Prompt context shows catalog, auto-pins [[index]], and shows opened pages
+    ctx = wiki.build_prompt_context(res["opened"], res["missing"])
+    assert "YOUR WIKI CATALOG:" in ctx
+    assert "WIKI PAGE [[index]]:" in ctx
+    assert "WIKI PAGE [[places/terinyo]]:" in ctx
+    assert "WIKI READ NOT FOUND: does-not-exist" in ctx
+
+    # Delete works
+    dres = wiki.apply_ops({"delete": ["lore"]})
+    assert dres["deleted"] == ["lore"]
+    assert wiki.read_page("lore") is None
+
+    # Decision parser supports wiki-only turn (keys == "")
+    k, thought, _, _, wops = parse_agent_decision_full(
+        '{"thought":"Consult village notes","keys":"","wiki":{"read":["places/terinyo"]}}'
+    )
+    assert k == ""
+    assert thought == "Consult village notes"
+    assert wops == {"read": ["places/terinyo"]}
+
+
+def test_auto_compaction_and_wiki_consolidation(tmp_path):
+    import json
+
+    from roguebench.runner import compact_history
+    from roguebench.wiki import AgentWiki
+
+    class _FakeLLM:
+        def __init__(self, fail: bool = False):
+            self.fail = fail
+
+        def complete_raw(self, system_prompt, messages, enable_thinking=False, max_tokens=2048):
+            if self.fail:
+                raise RuntimeError("transient provider timeout")
+            return (
+                json.dumps(
+                    {
+                        "summary": "Explored town, learned movement keys, heading to first cave.",
+                        "wiki": {
+                            "write": {"index": "# Index\n- [[controls]]\n- [[places/cave]]"},
+                            "append": {"controls": "- Arrow keys move\n- '>' descends stairs"},
+                        },
+                    }
+                ),
+                420,
+                110,
+            )
+
+    wiki = AgentWiki(tmp_path)
+    history = []
+    for i in range(1, 13):
+        history.append({"role": "user", "content": f"Step {i} | moved east"})
+        history.append({"role": "assistant", "content": json.dumps({"thought": f"step {i}", "keys": "l"})})
+
+    recent, summary, info = compact_history(
+        llm=_FakeLLM(),
+        wiki=wiki,
+        history=history,
+        compacted_summary="",
+        keep_recent=4,
+        run_dir=tmp_path,
+        step=12,
+    )
+    assert info["compacted"] is True and info["fallback"] is False
+    assert info["turns_compacted"] == 8
+    assert len(recent) == 8  # 4 most recent turns kept verbatim
+    assert "heading to first cave" in summary
+    assert wiki.read_page("index") is not None
+    assert "'>' descends stairs" in wiki.read_page("controls")[1]
+    assert (tmp_path / "compaction_log.jsonl").exists()
+
+    # Fallback must never crash a run when LLM fails
+    recent2, summary2, info2 = compact_history(
+        llm=_FakeLLM(fail=True),
+        wiki=wiki,
+        history=history,
+        compacted_summary=summary,
+        keep_recent=4,
+        run_dir=tmp_path,
+        step=24,
+    )
+    assert info2["compacted"] is True and info2["fallback"] is True
+    assert len(recent2) == 8
+    assert "heading to first cave" in summary2
+
+
+def test_backup_includes_wiki_and_compaction_log(tmp_path):
+    import tarfile
+
+    from roguebench.backup import build_backup_archive
+    from roguebench.storage import Storage
+    from roguebench.wiki import AgentWiki
+
+    storage = Storage(tmp_path / "data")
+    rid = "adom-test-wiki"
+    rdir = storage.run_dir(rid)
+    wiki = AgentWiki(rdir)
+    wiki.write_page("places/terinyo", "# Terinyo\nSafe town.")
+    (rdir / "compaction_log.jsonl").write_text('{"step":24}\n', encoding="utf-8")
+
+    archive = tmp_path / "backup.tar.gz"
+    build_backup_archive(storage, archive)
+    with tarfile.open(archive, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert f"runs/{rid}/wiki/places/terinyo.md" in names
+    assert f"runs/{rid}/compaction_log.jsonl" in names

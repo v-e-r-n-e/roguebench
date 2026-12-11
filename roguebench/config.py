@@ -247,6 +247,9 @@ class RunConfig:
     character_name: str = "RogueBot"
     step_delay_ms: int = 60
     history_window: int = 16
+    compact_every_turns: int = 24
+    compact_keep_recent: int = 8
+    compact_token_threshold: int = 32000
     suite_id: str | None = None
     extra: dict = field(default_factory=dict)
 

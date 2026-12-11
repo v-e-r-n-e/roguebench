@@ -8,6 +8,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -63,6 +64,7 @@ class AgentDecision:
     thought: str
     notes: str | None
     scratchpad_patch: dict[str, str] | None
+    wiki_ops: dict[str, Any] | None
     reasoning: str
     raw_content: str
     latency_ms: int
@@ -81,19 +83,31 @@ def _extract_scratchpad_patch(obj: dict) -> dict[str, str] | None:
     patch: dict[str, str] = {}
     for k, v in sp.items():
         ks = str(k).strip().lower()
-        if not ks:
-            continue
-        if v is None:
+        if not ks or v is None:
             continue
         patch[ks] = str(v).strip()
     return patch or None
 
 
-def parse_agent_decision_full(raw_text: str) -> tuple[str, str, str | None, dict[str, str] | None]:
-    """Robustly parse {"thought", "keys", "notes", "scratchpad"} from model output."""
+def _extract_wiki_ops(obj: dict) -> dict[str, Any] | None:
+    w = obj.get("wiki")
+    if not isinstance(w, dict):
+        return None
+    ops: dict[str, Any] = {}
+    if isinstance(w.get("write"), dict):
+        ops["write"] = {str(k): str(v) for k, v in w["write"].items() if v is not None}
+    if isinstance(w.get("append"), dict):
+        ops["append"] = {str(k): str(v) for k, v in w["append"].items() if v is not None}
+    if isinstance(w.get("read"), (list, str)):
+        ops["read"] = [str(w["read"])] if isinstance(w["read"], str) else [str(x) for x in w["read"] if x]
+    if isinstance(w.get("delete"), list):
+        ops["delete"] = [str(x) for x in w["delete"] if x]
+    return ops or None
+
+
+def parse_json_object(raw_text: str) -> dict | None:
     text = (raw_text or "").strip()
     candidates: list[str] = []
-
     m = JSON_BLOCK_RE.search(text)
     if m:
         candidates.append(m.group(1))
@@ -101,19 +115,30 @@ def parse_agent_decision_full(raw_text: str) -> tuple[str, str, str | None, dict
     end = text.rfind("}")
     if start != -1 and end > start:
         candidates.append(text[start : end + 1])
-
     for cand in candidates:
         try:
             obj = json.loads(cand)
-            if isinstance(obj, dict) and "keys" in obj:
-                keys = str(obj.get("keys", ""))
-                thought = str(obj.get("thought", "")).strip()
-                notes_val = obj.get("notes")
-                notes = str(notes_val).strip() if notes_val is not None and str(notes_val).strip() else None
-                patch = _extract_scratchpad_patch(obj)
-                return keys, thought, notes, patch
+            if isinstance(obj, dict):
+                return obj
         except json.JSONDecodeError:
             pass
+    return None
+
+
+def parse_agent_decision_full(
+    raw_text: str,
+) -> tuple[str, str, str | None, dict[str, str] | None, dict[str, Any] | None]:
+    """Robustly parse {"thought", "keys", "wiki", "notes", "scratchpad"} from model output."""
+    text = (raw_text or "").strip()
+    obj = parse_json_object(text)
+    if obj is not None and ("keys" in obj or "wiki" in obj):
+        keys = str(obj.get("keys", "")) if obj.get("keys") is not None else ""
+        thought = str(obj.get("thought", "")).strip()
+        notes_val = obj.get("notes")
+        notes = str(notes_val).strip() if notes_val is not None and str(notes_val).strip() else None
+        patch = _extract_scratchpad_patch(obj)
+        wiki_ops = _extract_wiki_ops(obj)
+        return keys, thought, notes, patch, wiki_ops
 
     # Regex fallback for slightly malformed JSON
     km = re.search(r'"keys"\s*:\s*"((?:\\.|[^"\\])*)"', text)
@@ -123,18 +148,18 @@ def parse_agent_decision_full(raw_text: str) -> tuple[str, str, str | None, dict
         keys = bytes(km.group(1), "utf-8").decode("unicode_escape", errors="ignore")
         thought = bytes(tm.group(1), "utf-8").decode("unicode_escape", errors="ignore") if tm else text[:200]
         notes = bytes(nm.group(1), "utf-8").decode("unicode_escape", errors="ignore") if nm else None
-        return keys, thought, notes, None
+        return keys, thought, notes, None, None
 
     lm = re.search(r"KEYS:\s*(.+)", text, re.IGNORECASE)
     if lm:
-        return lm.group(1).strip().strip("`'\""), text[:240], None, None
+        return lm.group(1).strip().strip("`'\""), text[:240], None, None, None
 
-    return "<SPACE>", f"[fallback parse] {text[:200]}", None, None
+    return "<SPACE>", f"[fallback parse] {text[:200]}", None, None, None
 
 
 def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
     """Backwards-compatible 3-tuple wrapper."""
-    keys, thought, notes, _ = parse_agent_decision_full(raw_text)
+    keys, thought, notes, _, _ = parse_agent_decision_full(raw_text)
     return keys, thought, notes
 
 
@@ -185,7 +210,7 @@ class LLMClient:
         latency_ms = int(elapsed_s * 1000)
         tok_per_s = round(c_tok / elapsed_s, 1) if c_tok > 0 else 0.0
 
-        keys, thought, notes, scratchpad_patch = parse_agent_decision_full(raw_content)
+        keys, thought, notes, scratchpad_patch, wiki_ops = parse_agent_decision_full(raw_content)
         # Keep key bursts bounded so an agent never spams 50 blind keys in a single turn
         if len(keys) > 24:
             keys = keys[:24]
@@ -195,6 +220,7 @@ class LLMClient:
             thought=thought,
             notes=notes,
             scratchpad_patch=scratchpad_patch,
+            wiki_ops=wiki_ops,
             reasoning=reasoning,
             raw_content=raw_content,
             latency_ms=latency_ms,
@@ -202,6 +228,20 @@ class LLMClient:
             completion_tokens=c_tok,
             tok_per_s=tok_per_s,
         )
+
+    def complete_raw(
+        self,
+        system_prompt: str,
+        messages: list[dict],
+        enable_thinking: bool = False,
+        max_tokens: int = 2048,
+    ) -> tuple[str, int, int]:
+        """Run a raw completion (used for auto-compaction & wiki consolidation)."""
+        if self.spec.provider == "anthropic":
+            raw_content, _, p_tok, c_tok = self._call_anthropic(system_prompt, messages, enable_thinking, max_tokens)
+        else:
+            raw_content, _, p_tok, c_tok = self._call_openai_compat(system_prompt, messages, enable_thinking, max_tokens)
+        return raw_content, p_tok, c_tok
 
     def _call_openai_compat(
         self,

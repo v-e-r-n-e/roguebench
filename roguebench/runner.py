@@ -1,4 +1,4 @@
-"""Live concurrent agent runner, persistent scratchpad, checkpointing, and graceful resume."""
+"""Live concurrent agent runner, unbounded agent wiki, auto-compaction, checkpointing, and graceful resume."""
 
 from __future__ import annotations
 
@@ -13,9 +13,10 @@ from typing import Any
 
 from roguebench.config import RunConfig
 from roguebench.games import GameStats, get_adapter
-from roguebench.llm import LLMClient, render_screen_png_b64
+from roguebench.llm import LLMClient, _extract_wiki_ops, parse_json_object, render_screen_png_b64
 from roguebench.pty_term import PtyTerminal, ScreenSnapshot
 from roguebench.storage import Storage
+from roguebench.wiki import AgentWiki
 
 
 SCRATCHPAD_SECTIONS = ("goals", "controls", "map", "inventory", "journal")
@@ -119,15 +120,21 @@ OUTPUT FORMAT (STRICT JSON ONLY — NO EXTRA PROSE OUTSIDE JSON):
 Respond with a single JSON object:
 {
   "thought": "1-2 concise sentences on what the screen shows and what you are doing next.",
-  "keys": "<keystrokes to send>",
-  "scratchpad": {"goals": "...", "controls": "...", "map": "...", "inventory": "...", "journal": "..."}
+  "keys": "<keystrokes to send, or \"\" if only reading/updating your wiki this turn>",
+  "wiki": {
+    "write": {"page_name": "full markdown content (creates or replaces page)"},
+    "append": {"page_name": "markdown lines to append to a page"},
+    "read": ["page_name_1", "page_name_2"],
+    "delete": ["obsolete_page"]
+  }
 }
 
-PERSISTENT SCRATCHPAD RULES:
-- You have a persistent notebook saved across turns (and across restarts). It has five optional sections:
-  goals, controls, map, inventory, journal.
-- Omit "scratchpad" (or include ONLY the sections you want to update) — any section you omit is kept as-is!
-- Use "controls" to record keys/commands you confirmed work in this game, "map" for places/stairs/exits, "goals" for your current plan, "inventory" for items/gear, and "journal" for other notes.
+PERSISTENT WIKI RULES:
+- You have an unbounded persistent Markdown wiki saved across turns, compactions, and restarts.
+- Organize it however you want: choose your own page names and nested folders (e.g. "index", "controls", "places/...", "items", "journal") and cross-reference pages with [[page_name]].
+- There is no size limit on pages or number of pages. Every turn you see your wiki catalog (all page names, sizes, and previews). If you create a page named "index", it is automatically pinned in your context every turn; any pages you request via "wiki.read" appear on the next turn.
+- Omit "wiki" (or omit unused subkeys) whenever you do not need to read or edit pages.
+- You may send "keys": "" with "wiki.read" to consult pages before acting (up to 2 consecutive wiki-only turns).
 
 KEYSTROKE RULES:
 - Printable keys are sent as literal characters: letters (case-sensitive), digits and punctuation.
@@ -137,6 +144,116 @@ KEYSTROKE RULES:
 - Menus mark each option's key with a highlighted letter. Plain text hides the highlight, so the observation lists them under MENU HOTKEYS (e.g. 'O = Options'): send exactly that letter, matching its case.
 - If the system tells you a key did nothing, do not send it again on that screen: read the screen and try something different.
 """
+
+COMPACTION_SYSTEM_PROMPT = """
+You are compacting older conversation history for an agent playing a terminal roguelike.
+Your job is two-fold:
+1. Produce a concise, factual rolling "summary" of what happened so far (goals, current location/situation, key discoveries, confirmed controls, mistakes to avoid).
+2. Consolidate any durable long-term knowledge from the compacted turns into the agent's unbounded Markdown wiki using "wiki" ops (write / append / delete), respecting whatever page structure the agent has already chosen (or starting a clean structure if empty).
+
+Respond with STRICT JSON ONLY:
+{
+  "summary": "Concise updated episode summary integrating the prior summary and the newly compacted turns.",
+  "wiki": {
+    "write": {"optional_page": "full markdown"},
+    "append": {"optional_page": "markdown lines to append"},
+    "delete": ["optional_obsolete_page"]
+  }
+}
+Omit "wiki" (or unused subkeys) if no wiki update is needed.
+"""
+
+
+def _format_turns_for_compaction(messages: list[dict]) -> str:
+    lines: list[str] = []
+    for msg in messages:
+        role = msg.get("role", "?")
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            content = " ".join(parts)
+        lines.append(f"{role.upper()}: {str(content).strip()}")
+    return "\n".join(lines)
+
+
+def compact_history(
+    llm: LLMClient,
+    wiki: AgentWiki,
+    history: list[dict],
+    compacted_summary: str,
+    keep_recent: int,
+    run_dir: Path,
+    step: int,
+) -> tuple[list[dict], str, dict[str, Any]]:
+    """Compress older rolling turns via LLM into compacted_summary + durable wiki updates."""
+    keep_msgs = max(2, keep_recent * 2)
+    if len(history) <= keep_msgs:
+        return history, compacted_summary, {"compacted": False}
+
+    older = history[:-keep_msgs]
+    recent = history[-keep_msgs:]
+    turns_compacted = max(1, len(older) // 2)
+
+    prompt_parts = [
+        f"CURRENT STEP: {step}",
+        f"PRIOR EPISODE SUMMARY:\n{compacted_summary or '(none yet)'}",
+        wiki.build_prompt_context(),
+        f"OLDER TURNS TO COMPACT ({turns_compacted} turns):\n{_format_turns_for_compaction(older)}",
+    ]
+    user_prompt = "\n\n".join(prompt_parts)
+
+    p_tok = 0
+    c_tok = 0
+    fallback = False
+    wiki_res: dict[str, Any] = {"written": [], "appended": [], "deleted": []}
+    new_summary = ""
+
+    try:
+        raw, p_tok, c_tok = llm.complete_raw(
+            system_prompt=COMPACTION_SYSTEM_PROMPT.strip(),
+            messages=[{"role": "user", "content": user_prompt}],
+            enable_thinking=False,
+            max_tokens=2048,
+        )
+        obj = parse_json_object(raw)
+        if obj is not None:
+            new_summary = str(obj.get("summary") or "").strip()
+            ops = _extract_wiki_ops(obj)
+            if ops:
+                # Only apply write/append/delete during compaction
+                safe_ops = {k: ops[k] for k in ("write", "append", "delete") if k in ops}
+                if safe_ops:
+                    wiki_res = wiki.apply_ops(safe_ops)
+        if not new_summary:
+            fallback = True
+    except Exception:
+        fallback = True
+
+    if fallback:
+        # Deterministic fallback so compaction never breaks a live run
+        digest = _format_turns_for_compaction(older[-12:])[:1400]
+        base = (compacted_summary + "\n" if compacted_summary else "") + f"[Steps up to {step}]\n{digest}"
+        new_summary = base[-3500:].strip()
+
+    entry = {
+        "ts": round(time.time(), 3),
+        "step": step,
+        "turns_compacted": turns_compacted,
+        "prompt_tokens": p_tok,
+        "completion_tokens": c_tok,
+        "fallback": fallback,
+        "summary_chars": len(new_summary),
+        "wiki_written": wiki_res.get("written", []),
+        "wiki_appended": wiki_res.get("appended", []),
+        "wiki_deleted": wiki_res.get("deleted", []),
+    }
+    try:
+        with (run_dir / "compaction_log.jsonl").open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(entry, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+    return recent, new_summary, {"compacted": True, **entry}
 
 
 @dataclass
@@ -294,6 +411,9 @@ class RunManager:
                         "character_name": config.character_name,
                         "step_delay_ms": config.step_delay_ms,
                         "history_window": config.history_window,
+                        "compact_every_turns": config.compact_every_turns,
+                        "compact_keep_recent": config.compact_keep_recent,
+                        "compact_token_threshold": config.compact_token_threshold,
                         "extra": config.extra,
                     }
                 ),
@@ -350,6 +470,9 @@ class RunManager:
             character_name=raw_cfg.get("character_name") or "RogueBot",
             step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
             history_window=int(raw_cfg.get("history_window") or 16),
+            compact_every_turns=int(raw_cfg.get("compact_every_turns") or 24),
+            compact_keep_recent=int(raw_cfg.get("compact_keep_recent") or 8),
+            compact_token_threshold=int(raw_cfg.get("compact_token_threshold") or 32000),
             suite_id=row.get("suite_id"),
             extra=raw_cfg.get("extra") or {},
         )
@@ -513,11 +636,24 @@ class RunManager:
             self.storage.update_run(run_id, status="running")
             self.broadcast({"type": "run_status", "run_id": run_id, "status": "running"})
 
+            wiki = AgentWiki(run_dir)
+
             # Restore agent state from checkpoint if resuming
             if ckpt:
                 start_step = int(ckpt.get("step", 0))
                 history: list[dict] = list(ckpt.get("history") or [])
-                scratchpad: dict[str, str] = dict(ckpt.get("scratchpad") or load_scratchpad_file(run_dir))
+                compacted_summary = str(ckpt.get("compacted_summary") or "")
+                compaction_count = int(ckpt.get("compaction_count") or 0)
+                opened_pages: dict[str, str] = dict(ckpt.get("opened_pages") or {})
+                missing_pages: list[str] = []
+                last_prompt_tokens = int(ckpt.get("last_prompt_tokens") or 0)
+                wiki_only_streak = int(ckpt.get("wiki_only_streak") or 0)
+                last_turn_was_wiki_only = False
+                # Migrate any legacy pre-wiki scratchpad into wiki/index.md on first resume
+                if not wiki.list_pages():
+                    legacy_sp = dict(ckpt.get("scratchpad") or load_scratchpad_file(run_dir))
+                    if legacy_sp:
+                        wiki.write_page("index", format_scratchpad(legacy_sp))
                 prev_raw = ckpt.get("prev_stats") or {}
                 prev_stats: GameStats | None = GameStats(**{k: prev_raw[k] for k in prev_raw if hasattr(GameStats, k)}) if prev_raw else None
                 last_hash = str(ckpt.get("last_hash") or "")
@@ -532,7 +668,13 @@ class RunManager:
             else:
                 start_step = 0
                 history = []
-                scratchpad = {}
+                compacted_summary = ""
+                compaction_count = 0
+                opened_pages = {}
+                missing_pages = []
+                last_prompt_tokens = 0
+                wiki_only_streak = 0
+                last_turn_was_wiki_only = False
                 prev_stats = None
                 last_hash = ""
                 same_hash_streak = 0
@@ -544,7 +686,7 @@ class RunManager:
                 tps_samples = []
                 last_action_summary = "Game started."
 
-            agent_notes = format_scratchpad(scratchpad)
+            agent_notes = wiki.render_ui_snapshot()
 
             # Record initial / resumed frame
             snap = term.snapshot()
@@ -612,20 +754,60 @@ class RunManager:
                 if not stats.alive or stats.won:
                     break
 
-                # Track repeated identical screens
-                if snap.screen_hash == last_hash:
+                # Track repeated identical screens (don't penalize wiki-only read turns)
+                if last_turn_was_wiki_only:
+                    last_turn_was_wiki_only = False
+                elif snap.screen_hash == last_hash:
                     same_hash_streak += 1
                     stuck_steps += 1
                 else:
                     same_hash_streak = 0
                 last_hash = snap.screen_hash
 
+                # Auto-compact older rolling history into compacted_summary + durable wiki updates
+                keep_msgs = max(2, cfg.compact_keep_recent * 2)
+                compact_trigger_msgs = max(keep_msgs + 4, cfg.compact_every_turns * 2)
+                if len(history) >= compact_trigger_msgs or (
+                    last_prompt_tokens >= cfg.compact_token_threshold and len(history) > keep_msgs
+                ):
+                    history, compacted_summary, cinfo = compact_history(
+                        llm=llm,
+                        wiki=wiki,
+                        history=history,
+                        compacted_summary=compacted_summary,
+                        keep_recent=cfg.compact_keep_recent,
+                        run_dir=run_dir,
+                        step=step,
+                    )
+                    if cinfo.get("compacted"):
+                        compaction_count += 1
+                        total_prompt_tok += int(cinfo.get("prompt_tokens") or 0)
+                        total_comp_tok += int(cinfo.get("completion_tokens") or 0)
+                        last_prompt_tokens = 0
+                        agent_notes = wiki.render_ui_snapshot()
+                        touched = list(cinfo.get("wiki_written") or []) + list(cinfo.get("wiki_appended") or [])
+                        wt_note = f"; updated wiki pages: {', '.join(touched)}" if touched else ""
+                        self._emit_step(
+                            handle=handle,
+                            step=step,
+                            snap=snap,
+                            stats=stats,
+                            thought=f"Auto-compacted {cinfo['turns_compacted']} older turns (#{compaction_count}){wt_note}.",
+                            reasoning="",
+                            keys="",
+                            notes=agent_notes,
+                            latency_ms=0,
+                            tok_per_s=0.0,
+                            source="system",
+                        )
+
                 # Build user observation for this turn
                 obs_parts = [
                     f"STEP {step}/{cfg.max_steps} | LAST ACTION: {last_action_summary}",
                 ]
-                if agent_notes:
-                    obs_parts.append(f"YOUR PERSISTENT SCRATCHPAD:\n{agent_notes}")
+                if compacted_summary:
+                    obs_parts.append(f"EPISODE SUMMARY SO FAR (auto-compacted earlier turns):\n{compacted_summary}")
+                obs_parts.append(wiki.build_prompt_context(opened_pages, missing_pages))
                 if no_effect_keys:
                     tried = ", ".join(repr(k) for k in no_effect_keys)
                     obs_parts.append(
@@ -653,10 +835,6 @@ class RunManager:
                 else:
                     user_msg = {"role": "user", "content": user_text}
 
-                max_msgs = max(4, cfg.history_window * 2)
-                if len(history) > max_msgs:
-                    history = history[-max_msgs:]
-
                 call_messages = history + [user_msg]
 
                 decision = llm.complete(
@@ -672,14 +850,23 @@ class RunManager:
 
                 total_prompt_tok += decision.prompt_tokens
                 total_comp_tok += decision.completion_tokens
+                last_prompt_tokens = decision.prompt_tokens
                 latencies.append(decision.latency_ms)
                 if decision.tok_per_s > 0:
                     tps_samples.append(decision.tok_per_s)
 
-                if decision.scratchpad_patch or decision.notes is not None:
-                    scratchpad = merge_scratchpad(scratchpad, decision.scratchpad_patch, decision.notes)
-                    agent_notes = format_scratchpad(scratchpad)
-                    save_scratchpad_files(run_dir, scratchpad)
+                # Apply unbounded wiki operations (plus backwards-compat fallback for legacy scratchpad/notes)
+                wres = wiki.apply_ops(decision.wiki_ops)
+                if not decision.wiki_ops:
+                    if decision.scratchpad_patch:
+                        for sec, body in decision.scratchpad_patch.items():
+                            if body:
+                                wiki.write_page(sec, body)
+                    elif decision.notes:
+                        wiki.append_page("notes", decision.notes)
+                opened_pages = wres["opened"]
+                missing_pages = wres["missing"]
+                agent_notes = wiki.render_ui_snapshot()
 
                 history.append({"role": "user", "content": f"Step {step} | {last_action_summary}"})
                 history.append(
@@ -692,23 +879,35 @@ class RunManager:
                     }
                 )
 
-                # Execute keys on PTY
-                keys_to_send = decision.keys if decision.keys else "<SPACE>"
-                term.send_keys(keys_to_send)
-                if cfg.step_delay_ms > 0:
-                    time.sleep(cfg.step_delay_ms / 1000.0)
-                term.drain(idle_timeout=0.06, max_wait=0.25)
-
-                post_snap = term.snapshot()
-                post_stats = adapter.parse_screen(post_snap, prev_stats)
-                prev_stats = post_stats
-                if post_snap.screen_hash == snap.screen_hash:
-                    if keys_to_send not in no_effect_keys:
-                        no_effect_keys.append(keys_to_send)
-                    last_action_summary = f"Sent keys {keys_to_send!r}; the screen did not change"
+                # Allow up to 2 consecutive wiki-only turns (keys == "") so the agent can read pages before acting
+                is_wiki_only = (not decision.keys) and bool(decision.wiki_ops) and wiki_only_streak < 2
+                if is_wiki_only:
+                    wiki_only_streak += 1
+                    last_turn_was_wiki_only = True
+                    post_snap = snap
+                    post_stats = stats
+                    keys_to_send = ""
+                    touched = wres["written"] + wres["appended"]
+                    read_list = list(opened_pages.keys())
+                    last_action_summary = f"Wiki turn (read={read_list}, updated={touched})"
                 else:
-                    no_effect_keys = []
-                    last_action_summary = f"Sent keys {keys_to_send!r}"
+                    wiki_only_streak = 0
+                    keys_to_send = decision.keys if decision.keys else "<SPACE>"
+                    term.send_keys(keys_to_send)
+                    if cfg.step_delay_ms > 0:
+                        time.sleep(cfg.step_delay_ms / 1000.0)
+                    term.drain(idle_timeout=0.06, max_wait=0.25)
+
+                    post_snap = term.snapshot()
+                    post_stats = adapter.parse_screen(post_snap, prev_stats)
+                    prev_stats = post_stats
+                    if post_snap.screen_hash == snap.screen_hash:
+                        if keys_to_send not in no_effect_keys:
+                            no_effect_keys.append(keys_to_send)
+                        last_action_summary = f"Sent keys {keys_to_send!r}; the screen did not change"
+                    else:
+                        no_effect_keys = []
+                        last_action_summary = f"Sent keys {keys_to_send!r}"
 
                 norm = adapter.normalized_score(post_stats)
                 self._emit_step(
@@ -751,8 +950,12 @@ class RunManager:
                     run_dir,
                     {
                         "step": step,
-                        "history": history[-max_msgs:],
-                        "scratchpad": scratchpad,
+                        "history": history,
+                        "compacted_summary": compacted_summary,
+                        "compaction_count": compaction_count,
+                        "opened_pages": opened_pages,
+                        "last_prompt_tokens": last_prompt_tokens,
+                        "wiki_only_streak": wiki_only_streak,
                         "prev_stats": post_stats.to_dict(),
                         "last_hash": post_snap.screen_hash,
                         "same_hash_streak": same_hash_streak,

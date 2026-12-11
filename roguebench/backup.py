@@ -75,10 +75,24 @@ def build_backup_archive(storage: Storage, out_path: Path) -> dict[str, Any]:
                 if not run_dir.is_dir():
                     continue
                 rid = run_dir.name
-                for fname in ("trace.jsonl", "session.cast", "checkpoint.json", "scratchpad.json", "scratchpad.md"):
+                for fname in (
+                    "trace.jsonl",
+                    "session.cast",
+                    "checkpoint.json",
+                    "compaction_log.jsonl",
+                    "scratchpad.json",
+                    "scratchpad.md",
+                ):
                     p = run_dir / fname
                     if p.is_file() and not p.is_symlink():
                         included_files.append((p, f"runs/{rid}/{fname}"))
+                # Unbounded agent wiki pages (preserve nested folder structure)
+                wiki_root = run_dir / "wiki"
+                if wiki_root.is_dir():
+                    for p in sorted(wiki_root.rglob("*.md")):
+                        if p.is_file() and not p.is_symlink():
+                            rel = p.relative_to(run_dir)
+                            included_files.append((p, f"runs/{rid}/{rel.as_posix()}"))
                 # Postmortems and native game save files (for resuming runs after restore)
                 for pattern in (
                     "home/.adom.data/*.flg",

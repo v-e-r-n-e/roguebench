@@ -26,6 +26,7 @@ from roguebench.config import RunConfig, key_proxy, load_custom_models
 from roguebench.games import ADAPTERS, list_adapters
 from roguebench.runner import RunManager
 from roguebench.storage import Storage
+from roguebench.wiki import AgentWiki
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -236,6 +237,24 @@ def get_run_cast(run_id: str):
     if not cast.exists():
         raise HTTPException(status_code=404, detail="Cast not found")
     return FileResponse(str(cast), media_type="application/x-asciicast", filename=f"{run_id}.cast")
+
+
+@app.get("/api/runs/{run_id}/wiki")
+def get_run_wiki(run_id: str) -> dict:
+    run = storage.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    run_dir = storage.run_dir(run_id)
+    wiki = AgentWiki(run_dir)
+    compactions: list[dict] = []
+    clog = run_dir / "compaction_log.jsonl"
+    if clog.exists():
+        for line in clog.read_text(encoding="utf-8", errors="ignore").splitlines():
+            try:
+                compactions.append(json.loads(line))
+            except Exception:
+                pass
+    return {"run_id": run_id, "pages": wiki.export_all(), "compactions": compactions}
 
 
 @app.get("/api/leaderboard")
