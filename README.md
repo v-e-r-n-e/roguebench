@@ -99,6 +99,10 @@ Drop a `models.json` file in the repo root (or `data/models.json`):
 ]
 ```
 
+## Research notes
+
+The [wiki](wiki/README.md) collects what we've learned: human baselines for each game (turns to win, top players, how human games score), what runs cost on each model, prompt caching per provider, behaviour seen in live runs, and how the site is operated. The human game records and the analysis script are in [`research/humans/`](research/humans/).
+
 ## License
 
 MIT License. Game binaries (ADOM 3.3.3, NetHack, DCSS, Brogue CE, Angband) are downloaded at install time under their own respective licenses and are not bundled in this repository.

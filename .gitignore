@@ -12,3 +12,6 @@ runtime/
 dist/
 build/
 .pytest_cache/
+
+# Human game records for the research notes (wiki/human-baselines.md)
+!research/humans/data/
