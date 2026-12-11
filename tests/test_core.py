@@ -131,3 +131,16 @@ def test_observation_lists_hotkeys_from_terminal_output():
     assert "MENU HOTKEYS" in obs
     assert "P = Play the Game" in obs and "C = Credits" in obs
 
+
+def test_every_game_gets_the_same_instructions():
+    """The harness is generic: no game may ship its own guide or keybinding list."""
+    from roguebench.games import ADAPTERS
+    from roguebench.runner import SYSTEM_PROMPT
+
+    prompts = set()
+    for adapter in ADAPTERS.values():
+        assert not hasattr(adapter, "system_prompt")
+        text = SYSTEM_PROMPT.format(name="X", version="Y", cols=adapter.cols, rows=adapter.rows)
+        prompts.add(text.replace(str(adapter.cols), "C").replace(str(adapter.rows), "R"))
+    assert len(prompts) == 1
+

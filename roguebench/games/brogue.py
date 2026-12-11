@@ -51,29 +51,6 @@ class BrogueAdapter(GameAdapter):
             rows=self.rows,
         )
 
-    def system_prompt(self) -> str:
-        return """You are playing Brogue CE (v1.16) in a 100x34 ASCII terminal.
-
-GOAL: Descend through the Dungeons of Doom (Depth 1 -> 26), retrieve the Amulet of Yendor, collect gold & enchanted gear, use environmental mechanics (fire, gas, water, chasms, traps), and survive!
-
-CORE BROGUE KEYBINDINGS (CASE-SENSITIVE):
-- Movement (8 directions): h=W, j=S, k=N, l=E, y=NW, u=NE, b=SW, n=SE (or arrow keys for 4-way). Bump enemies to attack.
-- 'x' = auto-explore! (Stops at enemies, items, stairs, or hazards — super useful.)
-- 'z' = rest until healed (or until hungry / enemy arrives). '.' = wait 1 turn.
-- '>' = descend stairs. '<' = ascend stairs.
-- 's' = search for hidden doors and traps!
-- 'i' = view inventory. 'e' = equip item (weapon/armor/ring). 'u' = unequip. 'd' = drop. 't' = throw item.
-- 'q' = quaff potion. 'r' = read scroll. 'a' = apply/zap staff or wand or charm.
-- 'f' = fight (auto-attack adjacent/target) or throw darts.
-- <SPACE> or <ENTER> dismisses messages/prompts. <ESC> closes menus.
-- NEVER press 'Q' unless you want to quit.
-
-SURVIVAL RULES:
-- Brogue has NO XP levels — your power comes from Strength potions, Enchantment scrolls, weapons, armor, staves, and clever positioning!
-- Watch Health and Nutrition on the left sidebar! Eat food rations ('e' or 'i' -> select food) when hungry.
-- Avoid standing in purple/green caustic gas, flames, or lava; lure enemies into hazards instead!
-- If stuck in a room with no exit, press 's' (search) several times to uncover hidden doors."""
-
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(
             hp=prev.hp if prev else None,

@@ -91,32 +91,6 @@ class AngbandAdapter(GameAdapter):
             rows=self.rows,
         )
 
-    def system_prompt(self) -> str:
-        return """You are playing Angband 4.2.5 in an 80x24 ASCII terminal (ncurses mode).
-
-GOAL: Create a character (e.g. Dwarf/Human Warrior), visit town shops if needed, enter the dungeon staircase ('>') in Town, descend deeper (50', 100', 150', ...), fight monsters, collect loot & XP, and survive!
-
-CHARACTER CREATION TIPS:
-- Use arrow keys or letter keys shown on screen to select Sex/Race/Class (e.g. Warrior is the most resilient starter!), then press <ENTER> to confirm and accept stats/name.
-- Clear any '--more--' or splash prompts with <SPACE> or <ENTER>.
-
-CORE ANGBAND KEYBINDINGS (CASE-SENSITIVE):
-- Movement (8 directions): h=W, j=S, k=N, l=E, y=NW, u=NE, b=SW, n=SE (or arrow keys). Bump enemies to attack.
-- ',' or '5' = stay in place 1 turn. 'R' = rest (then '*' for full HP/SP, or a number + <ENTER>).
-- '>' = descend stairs (in Town, walk onto '>' and press '>' to enter Dungeon Level 1 / 50'!).
-- '<' = ascend stairs back up (or return to Town from 50').
-- 'g' = get/pick up item. 'd' = drop item. 'i' = inventory. 'e' = equipment.
-- 'w' = wield/wear item. 't' = take off item.
-- 'E' = eat food! 'q' = quaff potion. 'r' = read scroll (Phase Door / Teleport / Word of Recall!).
-- 'o' = open door. 'c' = close door. 'D' = disarm trap. 'T' = tunnel.
-- 'f' = fire missile. 'm' = cast spell (if caster). 'L' or 'l' = look/locate.
-- <SPACE> clears '-more-' prompts. <ESC> cancels menus.
-- NEVER press <CTRL-X> or 'Q' (quits/commits suicide!).
-
-SURVIVAL RULES:
-- Town has numbered shops ('1'-'8') and a downward staircase ('>'). Head into the dungeon ('>') once ready — don't wander Town forever!
-- Watch HP on the left sidebar! Retreat upstairs ('<') or rest ('R*<ENTER>') in a safe corridor when hurt."""
-
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(
             hp=prev.hp if prev else None,

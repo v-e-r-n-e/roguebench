@@ -17,22 +17,32 @@ from roguebench.pty_term import PtyTerminal, ScreenSnapshot
 from roguebench.storage import Storage
 
 
+# The only instructions a model gets. Identical for every game: no per-game guides,
+# keybinding lists or parsed stats, so the benchmark measures reading and playing the game.
+SYSTEM_PROMPT = """
+You are playing the roguelike {name} {version} in a text terminal {cols} columns wide and {rows} rows tall.
+Each turn you see the whole screen as text and choose the keys to press.
+
+GOAL: Start a new game and play it as well as you can: survive, gain experience, and get as deep as possible.
+Work out the game's menus, prompts and controls from what is on screen and from what you know about the game.
+"""
+
 AGENT_PROTOCOL = """
 OUTPUT FORMAT (STRICT JSON ONLY — NO EXTRA PROSE OUTSIDE JSON):
 Respond with a single JSON object:
 {
-  "thought": "1-2 concise sentences analyzing the current screen, threats, HP, and immediate goal.",
-  "keys": "<keystrokes to send, e.g. 'l', 'j', 'o', '<SPACE>', '<ENTER>', 'e'>",
-  "notes": "Optional updated persistent memory (goals, dungeon layout, stairs, quests, item IDs). Omit or null if unchanged."
+  "thought": "1-2 concise sentences on what the screen shows and what you are doing next.",
+  "keys": "<keystrokes to send>",
+  "notes": "Optional updated persistent memory for yourself. Omit or null if unchanged."
 }
 
 KEYSTROKE RULES:
-- Use literal characters for normal keys: h, j, k, l, y, u, b, n, ., >, <, ,, i, e, o, c, s, q, r, w, a, etc.
-- Use symbolic tokens for special keys: <ENTER>, <SPACE>, <ESC>, <TAB>, <BS>, <UP>, <DOWN>, <LEFT>, <RIGHT>, <CTRL-D>, <F1>-<F7>.
-- Prefer 1 keystroke per turn (or a short 2-3 key menu/command sequence like 'el' or 'g<ENTER>' when certain). Never send long blind movement chains.
-- ALWAYS check the top/bottom lines for '--More--', '[more]', '(y/n)', or direction prompts and answer them directly!
-- Menus mark each option's key with a highlighted letter. Plain text hides the highlight, so the observation lists them under MENU HOTKEYS (e.g. 'P = Play the Game'): send exactly that letter, matching its case.
-- If the system tells you the screen has not changed, do NOT repeat the same key — inspect prompts, cursor position, or try a different direction/command.
+- Printable keys are sent as literal characters: letters (case-sensitive), digits and punctuation.
+- Special keys use tokens: <ENTER>, <SPACE>, <ESC>, <TAB>, <BS>, <UP>, <DOWN>, <LEFT>, <RIGHT>, <CTRL-X> (any letter), <F1>-<F8>.
+- Prefer one key per turn, or a short sequence (2-3 keys) when you are certain of every step. Never send long blind chains.
+- If the screen is asking for something (a menu choice, more text to page through, a yes/no question, a direction, a name), answer that first.
+- Menus mark each option's key with a highlighted letter. Plain text hides the highlight, so the observation lists them under MENU HOTKEYS (e.g. 'O = Options'): send exactly that letter, matching its case.
+- If the system tells you a key did nothing, do not send it again on that screen: read the screen and try something different.
 """
 
 
@@ -272,7 +282,13 @@ class RunManager:
             term.drain(idle_timeout=0.25, max_wait=2.0)
 
             llm = LLMClient(model)
-            system_prompt = adapter.system_prompt().strip() + "\n\n" + AGENT_PROTOCOL.strip()
+            system_prompt = (
+                SYSTEM_PROMPT.format(
+                    name=adapter.name, version=adapter.version, cols=launch.cols, rows=launch.rows
+                ).strip()
+                + "\n\n"
+                + AGENT_PROTOCOL.strip()
+            )
 
             handle.status = "running"
             self.storage.update_run(run_id, status="running")
@@ -368,10 +384,6 @@ class RunManager:
                 obs_parts = [
                     f"STEP {step}/{cfg.max_steps} | LAST ACTION: {last_action_summary}",
                 ]
-                if stats.phase == "playing":
-                    obs_parts.append(
-                        f"PARSED HUD: HP={stats.hp}/{stats.max_hp} XL={stats.xp_level} Depth={stats.depth} Loc={stats.location or '?'} Gold={stats.gold} Turns={stats.game_turns} Flags={stats.status_flags}"
-                    )
                 if agent_notes:
                     obs_parts.append(f"YOUR SAVED NOTES:\n{agent_notes}")
                 if no_effect_keys:
@@ -423,7 +435,7 @@ class RunManager:
                     agent_notes = decision.notes[:1200]
 
                 # Append compact text turn to history (strip image payloads from older turns)
-                history.append({"role": "user", "content": f"Step {step}: {stats.location or stats.phase} HP={stats.hp}/{stats.max_hp} | {last_action_summary}"})
+                history.append({"role": "user", "content": f"Step {step} | {last_action_summary}"})
                 history.append(
                     {
                         "role": "assistant",

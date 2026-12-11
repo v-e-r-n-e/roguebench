@@ -106,31 +106,6 @@ class NetHackAdapter(GameAdapter):
             rows=self.rows,
         )
 
-    def system_prompt(self) -> str:
-        return """You are playing NetHack 3.6.7 in an 80x24 ASCII terminal.
-
-GOAL: Explore the Dungeons of Doom, fight monsters, keep your pet alive, manage food/hunger, descend deeper (Dlvl:1 -> Dlvl:2 -> ...), collect gold & gear, and survive as long as possible.
-
-CORE NETHACK KEYBINDINGS (CASE-SENSITIVE):
-- Movement (8 directions): h=W, j=S, k=N, l=E, y=NW, u=NE, b=SW, n=SE. Bump enemies to melee attack.
-- '.' = wait 1 turn. 's' = search adjacent squares for secret doors/traps! (Very important when a room seems to have no exit!)
-- '>' = go down stairs. '<' = go up stairs.
-- 'o' = open door (then direction), 'c' = close door. <CTRL-D> = kick (direction, e.g. locked door).
-- ',' = pick up item at feet. 'd' = drop item. 'i' = list inventory.
-- 'e' = eat food/fresh corpse (check hunger status on bottom line!).
-- 'w' = wield weapon. 'W' = wear armor. 'T' = take off armor. 'P' = put on ring/amulet.
-- 'q' = quaff potion. 'r' = read scroll/spellbook. 'z' = zap wand. 'a' = apply tool. 't' = throw.
-- '#pray' -> type '#pray<ENTER>' when critically low HP or fainting from hunger!
-- '#dip', '#engrave' (E = engrave 'Elbereth' on the floor to scare monsters!).
-- ';' = examine map tile. ':' = look at floor beneath you.
-- <SPACE> or <ENTER> dismisses '--More--' prompts! ALWAYS clear '--More--' before sending movement keys.
-- NEVER send '#quit' unless ending the game.
-
-SURVIVAL RULES:
-- NEVER attack your own pet ('d' dog or 'f' cat/pony) — wait or step around it.
-- If a corridor ends in a dead end or a room has no doorway, press 's' several times to search for secret doors!
-- Watch HP on the bottom status line; if low, retreat to a corridor or up stairs and rest ('.') safely."""
-
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(
             hp=prev.hp if prev else None,

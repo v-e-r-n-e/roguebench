@@ -104,20 +104,12 @@ class GameAdapter(ABC):
         """Create isolated game directories/configs and return PTY launch command."""
 
     @abstractmethod
-    def system_prompt(self) -> str:
-        """Concise, accurate game-specific guide & keybinding cheatsheet for the LLM."""
-
-    @abstractmethod
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         """Extract structured telemetry and detect menus/death/win from the screen."""
 
     def parse_postmortem(self, run_dir: Path, last_stats: GameStats) -> GameStats:
         """Optional: enrich final stats from .flg / logfile / morgue after exit."""
         return last_stats
-
-    def auto_prompt_keys(self, snap: ScreenSnapshot) -> str | None:
-        """Optional fast-path for trivial blocking splash prompts if desired (default None)."""
-        return None
 
     def normalized_score(self, stats: GameStats) -> float:
         """Compute a 0..100 milestone-weighted RogueBench score for cross-game comparison."""

@@ -102,29 +102,6 @@ class DcssAdapter(GameAdapter):
             rows=self.rows,
         )
 
-    def system_prompt(self) -> str:
-        return """You are playing Dungeon Crawl Stone Soup (DCSS) in an 80x24 ASCII terminal.
-
-GOAL: Survive tactical combat in the Dungeon, explore thoroughly, collect weapons/armor/potions/scrolls, descend stairs (Dungeon:1 -> Dungeon:2 -> ...), worship and use god abilities, and go as deep as possible.
-
-CORE DCSS KEYBINDINGS (CASE-SENSITIVE):
-- Movement (8 directions): h=W, j=S, k=N, l=E, y=NW, u=NE, b=SW, n=SE. Bump enemies to melee attack.
-- 'o' = auto-explore! (Huge DCSS superpower: safely explores until an enemy, item, or stairs appears.)
-- '<TAB>' = auto-fight nearest visible monster! (Use carefully — retreat manually if HP gets low!)
-- '5' = rest until HP/MP full (stops immediately if an enemy appears). '.' = wait 1 turn.
-- '>' = descend stairs. '<' = ascend stairs (great escape tactic!).
-- 'g' = pick up item at feet. 'd' = drop. 'i' = inventory.
-- 'w' = wield weapon. 'W' = wear armor. 'P' = put on jewellery.
-- 'q' = quaff potion. 'r' = read scroll. 'V' = evoke wand/item. 'a' = use god ability (e.g. Trog's Berserk / Trog's Hand!).
-- 'f' = fire ranged weapon. 'x' = examine map. 'X' = level map.
-- <SPACE> or <ENTER> clears '--more--' prompts. <ESC> cancels menus.
-- NEVER press <CTRL-Q> (that quits the character permanently!).
-
-TACTICAL RULES:
-- Pull enemies into narrow corridors so you fight 1v1 instead of getting surrounded!
-- Check Health on the right HUD every turn. If HP < 45% in a fight, use a healing potion ('q'), god ability ('a'), or retreat upstairs ('<').
-- After clearing enemies, press '5' to heal to full before exploring more."""
-
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(
             hp=prev.hp if prev else None,

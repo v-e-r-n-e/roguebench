@@ -64,43 +64,6 @@ class AdomAdapter(GameAdapter):
             rows=self.rows,
         )
 
-    def system_prompt(self) -> str:
-        return """You are playing ADOM (Ancient Domains of Mystery) v3.3.3 in an 80x25 ASCII terminal.
-
-GOAL: Create a character, survive, explore Drakalor Chain & dungeons (Terinyo village, Puppy Cave, Carpenter's dungeon, Small Cave, Caverns of Chaos), gain XP/levels/gear, and push as deep as possible without dying.
-
-MENU & CHARACTER CREATION TIPS:
-- Title screen: the bottom line reads '--- Play the Game --- Credits ---'. Press P to play. <ENTER> and 'g' do nothing there.
-- From then on, menus mark each choice's key with a highlighted letter, listed under MENU HOTKEYS. Press the letter shown.
-- Press <SPACE> or <ENTER> whenever you see [more] / (more) / press any key prompts!
-- During character creation, you can pick quick options (e.g. 'r' for random or pick a sturdy race/class like Dwarf/Orc/High Elf + Fighter/Paladin/Barbarian/Archer), accept attributes, and enter a short name + <ENTER>.
-- If asked about tutorial/hints or star sign, follow the prompt letters shown on screen.
-
-CORE ADOM 3.3.3 KEYBINDINGS (CASE-SENSITIVE — NUMPAD MOVEMENT!):
-- IMPORTANT: DO NOT use h/j/k/l for movement! In ADOM 3.3.3, movement uses NUMPAD DIGITS (or arrow keys):
-    7=NW  8=N   9=NE
-    4=W   5=wait 6=E
-    1=SW  2=S   3=SE
-  Bump into enemies using 1-9 to melee attack!
-- '5' or '.' = wait one turn. 'w5' = rest until healed (interrupted by enemies).
-- '>' = descend stairs OR enter a location on the wilderness map (stand on '*' Terinyo or 'o' cave and press '>').
-- '<' = ascend stairs OR leave a dungeon/village back to the Drakalor Chain wilderness map.
-- ',' = pick up item(s) at feet. 'd' = drop item.
-- 'i' = open inventory & equipment screen (in ADOM, 'i' manages wearing/wielding too!).
-- 'e' = eat food/corpse! Watch for Hungry / Starving on the bottom status line!
-- 'o' = open door (then direction 1-9), 'c' = close door, 'k' = kick (direction 1-9).
-- 's' = search for secret doors/traps.
-- 'C' = chat with NPC (then direction 1-9) — talk to village elder / tiny girl / druid in Terinyo for quests!
-- 't' = shoot/throw missile weapon. 'q' = drink potion. 'r' = read scroll/book. 'z' = zap wand. 'Z' = cast spell.
-- 'a' = apply skill (e.g. First Aid, Healing). 'F1'-'F7' = tactics (F1 berserk, F4 normal, F7 coward — use coward to flee!).
-- '_' = pray to deity in dire emergencies. 'l' = look around (press 'l' then move cursor with 1-9, ESC to exit).
-- NEVER press 'Q' unless you want to quit the game!
-
-SURVIVAL RULES:
-- Watch HP (H:cur(max)) closely! Retreat or switch to Coward tactics (F7) and heal if HP drops below 40%.
-- On the wilderness map (DrCh), walk onto Terinyo ('*' near start) with 1-9 and press '>' to enter, or enter a nearby dungeon ('o') with '>'.
-- Always read row 00 message line(s) and clear [more] prompts with <SPACE>."""
-
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(
             hp=prev.hp if prev else None,
