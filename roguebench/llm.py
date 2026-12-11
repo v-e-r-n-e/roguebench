@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import re
+import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -299,15 +301,66 @@ def _extract_http_error(resp: httpx.Response) -> str:
     return (resp.text or resp.reason_phrase or "Request failed").strip()[:300]
 
 
+log = logging.getLogger(__name__)
+
+# Failures worth waiting out: the provider or a gateway in front of it is briefly down,
+# overloaded or rate-limiting. Anything else (a bad key, no credit, a missing model)
+# fails at once, since waiting won't fix it.
+RETRY_STATUSES = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529}
+RETRY_BUDGET_S = 300.0
+RETRY_MAX_DELAY_S = 30.0
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    try:
+        return min(60.0, max(1.0, float(resp.headers.get("retry-after", ""))))
+    except ValueError:
+        return None
+
+
 class LLMClient:
     """Synchronous HTTP client for Flare / OpenAI-compat / Anthropic / Gemini."""
 
     def __init__(self, spec: ModelSpec, timeout: float = 90.0) -> None:
         self.spec = spec
         self.client = httpx.Client(timeout=timeout)
+        self.retry_budget_s = RETRY_BUDGET_S
+        self.retry_base_s = 2.0
+        self._closed = threading.Event()
 
     def close(self) -> None:
+        # Stopping or suspending a run closes the client; that also ends any retry wait.
+        self._closed.set()
         self.client.close()
+
+    def _post(self, url: str, headers: dict, payload: dict) -> httpx.Response:
+        """POST, waiting out temporary failures with backoff (2, 4, 8, 16, then 30 s) for up
+        to retry_budget_s before giving up with the last error."""
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            try:
+                resp = self.client.post(url, headers=headers, json=payload)
+                if resp.status_code < 400:
+                    return resp
+                error = RuntimeError(f"HTTP {resp.status_code} ({self.spec.provider}): {_extract_http_error(resp)}")
+                if resp.status_code not in RETRY_STATUSES:
+                    raise error
+                delay = _retry_after(resp)
+            except httpx.TransportError as exc:  # timeouts, refused or dropped connections
+                if self._closed.is_set():
+                    raise
+                error = RuntimeError(f"{type(exc).__name__} ({self.spec.provider}): {exc or 'no response'}")
+                delay = None
+            attempt += 1
+            if delay is None:
+                delay = min(RETRY_MAX_DELAY_S, self.retry_base_s * 2 ** (attempt - 1))
+            elapsed = time.monotonic() - started
+            if self._closed.is_set() or elapsed + delay > self.retry_budget_s:
+                raise RuntimeError(f"{error} (gave up after {attempt} tries over {elapsed:.0f}s)") from error
+            log.warning("%s; retry %d in %.0fs", error, attempt, delay)
+            if self._closed.wait(delay):
+                raise error
 
     def complete(
         self,
@@ -431,10 +484,7 @@ class LLMClient:
             if thinking:
                 payload["reasoning_effort"] = "medium"
 
-        resp = self.client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            detail = _extract_http_error(resp)
-            raise RuntimeError(f"HTTP {resp.status_code} ({self.spec.provider}): {detail}")
+        resp = self._post(url, headers, payload)
         data = resp.json()
 
         choice = data["choices"][0]["message"]
@@ -506,10 +556,7 @@ class LLMClient:
             if self.spec.model.startswith("claude-sonnet-5-5"):
                 payload["thinking"] = {"type": "between_tools"}
 
-        resp = self.client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            detail = _extract_http_error(resp)
-            raise RuntimeError(f"HTTP {resp.status_code} ({self.spec.provider}): {detail}")
+        resp = self._post(url, headers, payload)
         data = resp.json()
 
         texts, thinkings = [], []

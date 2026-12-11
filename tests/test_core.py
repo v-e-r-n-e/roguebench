@@ -334,6 +334,78 @@ def test_provider_request_settings_and_claude_declines():
     assert "Claude declined this step: reasoning_extraction" in decision.reasoning
 
 
+def test_model_calls_wait_out_temporary_failures():
+    import threading
+    import time
+
+    import httpx
+    import pytest
+
+    from roguebench.config import MODEL_PRESETS
+    from roguebench.llm import LLMClient
+
+    ok = {"choices": [{"message": {"content": '{"keys": "P"}'}}], "usage": {}}
+
+    class Reply:
+        def __init__(self, status, body=None, headers=None):
+            self.status_code = status
+            self.body = body or {"error": {"message": "Bad Gateway"}}
+            self.headers = headers or {}
+            self.text = ""
+            self.reason_phrase = ""
+
+        def json(self):
+            return self.body
+
+    def client_with(replies, base=0.001, budget=5.0):
+        c = LLMClient(MODEL_PRESETS["openrouter"])
+        c.retry_base_s, c.retry_budget_s = base, budget
+        calls = []
+
+        def post(url, headers, json):
+            calls.append(1)
+            r = replies.pop(0) if len(replies) > 1 else replies[0]
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        c.client.post = post
+        return c, calls
+
+    def ask(c):
+        return c.complete("system", [{"role": "user", "content": "screen"}], enable_thinking=False)
+
+    # A gateway blip and a dropped connection are waited out
+    c, calls = client_with([Reply(502), httpx.ConnectError("refused"), Reply(503), Reply(200, ok)])
+    assert ask(c).keys == "P" and len(calls) == 4
+
+    # Retry-After is honoured (capped, at least 1 s): here it is the only wait
+    c, calls = client_with([Reply(429, headers={"retry-after": "1"}), Reply(200, ok)], base=10)
+    t = time.monotonic()
+    assert ask(c).keys == "P" and 0.9 < time.monotonic() - t < 3
+
+    # Errors that waiting can't fix fail at once
+    for status in (400, 401, 402, 404, 412):
+        c, calls = client_with([Reply(status)])
+        with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+            ask(c)
+        assert len(calls) == 1
+
+    # A server that stays down is given up on once the budget is spent
+    c, calls = client_with([Reply(502)], base=0.01, budget=0.2)
+    with pytest.raises(RuntimeError, match=r"HTTP 502 .*gave up after \d+ tries"):
+        ask(c)
+    assert len(calls) > 2
+
+    # Stopping the run ends a long wait straight away
+    c, calls = client_with([Reply(502)], base=60, budget=600)
+    threading.Timer(0.1, c.close).start()
+    t = time.monotonic()
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        ask(c)
+    assert time.monotonic() - t < 2
+
+
 def test_agent_wiki_unbounded_and_safe(tmp_path):
     from roguebench.llm import parse_agent_decision_full
     from roguebench.wiki import AgentWiki, normalize_page_name
