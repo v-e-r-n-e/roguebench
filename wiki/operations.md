@@ -120,3 +120,26 @@ Two frames a second is roughly five games running at once.
   bigger machine.
 - **Viewers can't spend money.** Starting runs, stopping them and sending keys all need the
   admin password.
+
+## Live budgets and reporting
+
+In **Admin → Active runs → Edit steps**, enter the new total decision limit for this life.
+The value must exceed the completed count and can be at most 5,000. An in-flight decision
+can finish. The next decision checks the new limit. Changing a budget leaves other lives
+and the agent's defaults alone. Registered benchmark budgets stay locked.
+
+The spectator connection count covers all open arena WebSockets. Multiple tabs count
+separately. This counter works independently of Google Analytics.
+
+The public arena on roguebench.sh and roguebench.verne.sh uses Tag Manager container
+`GTM-PR4VLPTW`, which routes to GA4 web stream `G-MQXMQFKHBM`. It loads only after opt-in.
+Signed-in admins and browsers signaling Global Privacy Control or Do Not Track are skipped.
+Spectators can change their choice in **Runs → Analytics settings**.
+
+Use **Reports → Realtime** to check incoming events and **Traffic acquisition** to review
+referrals. The container handles page views and browser history. The app sends `run_view`
+on opening a run, `replay_start` on playback and `share` after a successful copy. A copy
+doesn't establish that somebody posted the link. Event parameters include `run_id`,
+`game`, `model` and `run_status`. Register the parameters you need as event-scoped custom
+dimensions for breakdowns. For a post on X, append
+`&utm_source=x&utm_medium=social&utm_campaign=adom` to the versioned Copy link URL.

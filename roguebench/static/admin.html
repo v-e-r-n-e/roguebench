@@ -327,7 +327,7 @@
     margin-bottom: 8px;
   }
   .active-who { display: flex; flex-wrap: wrap; gap: 0 2ch; }
-  .active-actions { display: flex; align-items: center; gap: 2ch; }
+  .active-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 2ch; }
   .takeover { display: flex; gap: 2ch; }
   .takeover .line-input { flex: 1; min-width: 0; }
   .empty-note { padding: 8px 0; }
@@ -520,6 +520,10 @@
         <section class="win">
           <h2 class="win-label">Active runs</h2>
           <span class="win-label right"><button class="btn btn-text" id="refreshRunsBtn" type="button">Refresh</button></span>
+          <p class="prose win-intro">
+            <span id="connections" title="Open public arena WebSockets. Multiple tabs count separately."></span>
+            <a href="https://analytics.google.com/analytics/web/" target="_blank" rel="noopener noreferrer">Google Analytics ↗</a>
+          </p>
           <div id="activeList">
             <p class="empty-note">No runs are playing right now.</p>
           </div>
@@ -845,6 +849,9 @@ async function refreshRuns() {
   ]);
   allRuns = runsData.runs || [];
   allAgents = agentsData.agents || [];
+  const connections = runsData.spectator_connections;
+  $("connections").textContent = connections == null ? "" :
+    `${connections} spectator connection${connections === 1 ? "" : "s"} · `;
   renderActiveRuns();
   renderAgents();
   renderAllRuns();
@@ -909,6 +916,7 @@ function renderActiveRuns() {
         </div>
         <div class="active-actions">
           <a class="btn btn-text" href="/run/${encodeURIComponent(r.id)}">Watch</a>
+          ${r.locked ? "" : `<button class="btn" type="button" data-action="budget" data-id="${esc(r.id)}">Edit steps</button>`}
           <button class="btn" type="button" data-action="pause" data-id="${esc(r.id)}" data-status="${esc(r.status)}">${r.status === "paused" ? "Resume" : "Pause"}</button>
           <button class="btn btn-stop" type="button" data-action="stop" data-id="${esc(r.id)}">Stop</button>
         </div>
@@ -968,7 +976,27 @@ document.addEventListener("click", async (e) => {
   if (!btn) return;
   const id = btn.dataset.id;
   const action = btn.dataset.action;
-  if (action === "pause") {
+  if (action === "budget") {
+    const run = allRuns.find(r => r.id === id);
+    if (!run) return;
+    const value = prompt(`New total step budget for this run (${run.steps} used, max 5000). Increasing it may incur additional model charges.`, String(run.max_steps));
+    if (value === null || Number(value) === run.max_steps) return;
+    const total = Number(value);
+    if (!Number.isInteger(total) || total <= run.steps || total > 5000) {
+      alert(`Enter a whole number from ${run.steps + 1} to 5000.`);
+      return;
+    }
+    try {
+      await api(`/api/runs/${encodeURIComponent(id)}/budget`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ max_steps: total }),
+      });
+    } catch (ex) {
+      alert(ex.message);
+    }
+    await refreshRuns();
+  } else if (action === "pause") {
     await api(`/api/runs/${encodeURIComponent(id)}/${btn.dataset.status === "paused" ? "resume" : "pause"}`, { method: "POST" });
     await refreshRuns();
   } else if (action === "stop") {

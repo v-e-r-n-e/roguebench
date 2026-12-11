@@ -396,6 +396,18 @@ class LiveRunHandle:
     last_frame: dict | None = None
     last_stats: dict | None = None
     status: str = "starting"
+    budget_lock: threading.Lock = field(default_factory=threading.Lock)
+    budget_closed: bool = False
+    reserved_step: int = 0
+
+    def reserve_step(self, completed: int) -> bool:
+        """Check the latest limit at every decision boundary, including after an edit."""
+        with self.budget_lock:
+            if completed >= self.config.max_steps:
+                self.budget_closed = True
+                return False
+            self.reserved_step = completed + 1
+            return True
 
     def _abort_llm(self) -> None:
         llm = self.active_llm
@@ -479,6 +491,10 @@ class RunManager:
             loop.call_soon_threadsafe(_dispatch)
         except RuntimeError:
             pass
+
+    @property
+    def spectator_connections(self) -> int:
+        return len(self._subscribers)
 
     def get_handle(self, run_id: str) -> LiveRunHandle | None:
         with self._lock:
@@ -866,6 +882,28 @@ class RunManager:
         self.broadcast({"type": "run_status", "run_id": run_id, "status": h.status})
         return True
 
+    def set_step_budget(self, run_id: str, max_steps: int) -> None:
+        """Change this life only. Never restart a run or alter an ongoing decision."""
+        handle = self.get_handle(run_id)
+        if not handle:
+            raise ValueError("No active run with that ID.")
+        with handle.budget_lock:
+            row = self.storage.get_run(run_id)
+            if not row or handle.budget_closed or handle.stop_event.is_set() or row["status"] not in (
+                "starting", "running", "paused",
+            ):
+                raise ValueError("This run is no longer active.")
+            if handle.config.locked or row["locked"]:
+                raise ValueError("Registered benchmark budgets are fixed.")
+            minimum = max(row["steps"] + 1, handle.reserved_step)
+            if not minimum <= max_steps <= 5000:
+                raise ValueError(f"Choose a total between {minimum} and 5000 steps.")
+            config = json.loads(row["config_json"])
+            config["max_steps"] = max_steps
+            self.storage.update_run(run_id, max_steps=max_steps, config_json=json.dumps(config))
+            handle.config.max_steps = max_steps
+            self.broadcast({"type": "run_budget", "run_id": run_id, "max_steps": max_steps})
+
     def send_manual_keys(self, run_id: str, keys: str) -> bool:
         h = self.get_handle(run_id)
         if not h or h.config.locked:
@@ -1018,8 +1056,9 @@ class RunManager:
             prior = self.storage.get_run(run_id) if handle.resume else {}
             invalid_actions = prior.get("invalid_actions", 0)
             current_step = start_step
-            for step in range(start_step + 1, cfg.max_steps + 1):
-                current_step = step
+            while handle.reserve_step(current_step):
+                current_step += 1
+                step = current_step
                 if handle.stop_event.is_set():
                     break
 
@@ -1327,6 +1366,9 @@ class RunManager:
 
                 if not term.is_alive() or not post_stats.alive or post_stats.won:
                     break
+
+            with handle.budget_lock:
+                handle.budget_closed = True
 
             # Graceful save on suspend (e.g. Railway redeploy or admin Save & Suspend)
             saved_cleanly = False

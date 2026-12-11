@@ -209,6 +209,10 @@ class ContinueRunRequest(BaseModel):
     extra_steps: int = 0
 
 
+class StepBudgetRequest(BaseModel):
+    max_steps: int = Field(ge=1, le=5000, strict=True)
+
+
 # -------------------- Public Spectator Routes --------------------
 
 
@@ -312,13 +316,15 @@ def get_agent_wiki(agent_id: str) -> dict:
 
 
 @app.get("/api/runs")
-def get_runs(game: str | None = None, model: str | None = None, limit: int = 100) -> dict:
+def get_runs(request: Request, game: str | None = None, model: str | None = None, limit: int = 100) -> dict:
     runs = storage.list_runs(game=game, model=model, limit=limit)
     for r in runs:
         h = manager.get_handle(r["id"])
         if h and h.last_frame:
             r["last_frame"] = h.last_frame
         r["resumable"] = manager.is_resumable(r["id"])
+    if _is_admin_request(request):
+        return {"runs": runs, "spectator_connections": manager.spectator_connections}
     return {"runs": runs}
 
 
@@ -644,6 +650,16 @@ def continue_run(run_id: str, request: Request, req: ContinueRunRequest | None =
         return {"run_id": rid, "run": storage.get_run(rid)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/budget")
+def set_step_budget(run_id: str, req: StepBudgetRequest, request: Request) -> dict:
+    _require_admin(request)
+    try:
+        manager.set_step_budget(run_id, req.max_steps)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"max_steps": req.max_steps}
 
 
 @app.post("/api/runs/{run_id}/pause")

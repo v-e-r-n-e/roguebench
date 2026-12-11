@@ -164,6 +164,8 @@
   .conn { margin-left: auto; padding: 0 1ch; }
   .conn .dot { color: var(--dim); }
   .conn .dot.ok { color: var(--green); }
+  #metricsChoice { padding: 6px 2ch; background: #101c31; }
+  #metricsChoice button { margin-left: 1ch; }
   .conn .dot.warn { color: var(--brown); }
 
   /* ── Page ────────────────────────────────────────────────────────── */
@@ -842,6 +844,11 @@
   </header>
 
   <main class="page">
+    <div id="metricsChoice" hidden>
+      Allow Google Analytics cookies to measure visits and replays?
+      <button type="button" class="btn btn-text" id="metricsYes">Allow</button>
+      <button type="button" class="btn btn-text" id="metricsNo">Decline</button>
+    </div>
     <!-- ARENA -->
     <section class="view active" id="view-arena" aria-label="Arena">
       <div class="session-strip" id="sessionStrip" style="display:none;">
@@ -1032,6 +1039,7 @@
                 <option value="angband">Angband 4.2.5</option>
               </select>
             </span>
+            <button class="btn btn-text" type="button" id="metricsSettings" style="display:none">Analytics settings</button>
             <button class="btn" type="button" id="refreshHistBtn">Refresh</button>
           </div>
         </div>
@@ -1386,6 +1394,55 @@ async function fetchJson(url, opts) {
   return data;
 }
 
+// GTM owns GA4 configuration and history page views. Never send frame contents or notes.
+function gtag() { window.dataLayer.push(arguments); }
+let measuring = false;
+function reportRun(event, extra = {}) {
+  const run = state.selectedRun;
+  if (!measuring || !run) return;
+  gtag("event", event, {
+    run_id: run.id, game: run.game, model: run.model_name, run_status: run.status, ...extra,
+  });
+}
+
+function setupReporting() {
+  if (!["roguebench.sh", "roguebench.verne.sh"].includes(location.hostname) ||
+      state.meta.is_admin || navigator.globalPrivacyControl || navigator.doNotTrack === "1") return;
+  const key = "rb-analytics";
+  const choice = $("metricsChoice");
+  function choose(allow) {
+    try { localStorage.setItem(key, allow ? "yes" : "no"); } catch {}
+    choice.hidden = true;
+    sizeArena();
+    if (measuring === allow) return;
+    measuring = allow;
+    window["ga-disable-G-MQXMQFKHBM"] = !allow;
+    if (!document.getElementById("rb-gtm")) {
+      window.dataLayer = window.dataLayer || [];
+      gtag("consent", "default", {
+        analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied"
+      });
+      window.dataLayer.push({"gtm.start": Date.now(), event: "gtm.js"});
+      const script = document.createElement("script");
+      script.id = "rb-gtm";
+      script.async = true;
+      script.src = "https://www.googletagmanager.com/gtm.js?id=GTM-PR4VLPTW";
+      document.head.appendChild(script);
+    } else {
+      gtag("consent", "update", {analytics_storage: allow ? "granted" : "denied"});
+    }
+    if (state.view === "arena") reportRun("run_view");
+  }
+  $("metricsYes").onclick = () => choose(true);
+  $("metricsNo").onclick = () => choose(false);
+  $("metricsSettings").style.display = "";
+  $("metricsSettings").onclick = () => { choice.hidden = false; $("metricsYes").focus(); };
+  let saved;
+  try { saved = localStorage.getItem(key); } catch {}
+  if (saved === "yes") choose(true);
+  else if (saved !== "no") choice.hidden = false;
+}
+
 async function init() {
   state.meta = await fetchJson("/api/meta");
   renderKeyBar();
@@ -1404,6 +1461,8 @@ async function init() {
     } catch {}
   }
   connectWs();
+  setupReporting();
+  sizeArena();
 }
 
 // Same-document navigation from an old bookmark or an existing arena tab.
@@ -1432,7 +1491,7 @@ async function loadRuns(initialHash = "") {
   if (!state.selectedRunId && state.runs.length > 0 && !initialHash.startsWith("run/")) {
     const active = state.runs.find(r => LIVE_STATUSES.includes(r.status));
     const preferred = active || state.runs.find(r => r.game === "adom") || state.runs[0];
-    await selectRun(preferred.id, !initialHash);
+    await selectRun(preferred.id, !initialHash && !location.search);
   } else if (!state.selectedRunId && !initialHash.startsWith("run/")) {
     $("stageEmpty").style.display = "block";
     $("arenaStage").style.display = "none";
@@ -1523,6 +1582,7 @@ $("shareRun").onclick = async event => {
   const link = event.currentTarget;
   try {
     await navigator.clipboard.writeText(link.href);
+    reportRun("share", {method: "copy_link", content_type: "run", item_id: state.selectedRun.id});
     link.textContent = "Copied!";
     setTimeout(() => { link.textContent = "Copy link"; }, 1600);
   } catch {
@@ -1556,6 +1616,7 @@ async function selectRun(runId, updateHash = true) {
   renderSessionStripAndWall();
   renderStage();
   renderWiki();
+  if (state.view === "arena") reportRun("run_view");
 }
 
 function formatBytes(n) {
@@ -1983,6 +2044,7 @@ function togglePlayback() {
     return;
   }
   if (state.trace.length < 2) return;
+  reportRun("replay_start");
   if (state.viewIdx >= state.trace.length - 1) state.viewIdx = 0;
   state.tailing = false;
   state.playing = true;
@@ -2230,6 +2292,16 @@ function connectWs() {
           loadWiki(msg.run_id);
         }
       }
+    } else if (msg.type === "run_budget") {
+      const entry = state.activeMap.get(msg.run_id);
+      if (entry) entry.run.max_steps = msg.max_steps;
+      const row = state.runs.find(r => r.id === msg.run_id);
+      if (row) row.max_steps = msg.max_steps;
+      if (state.selectedRun?.id === msg.run_id) {
+        state.selectedRun.max_steps = msg.max_steps;
+        renderStage();
+      }
+      renderHistoryTable();
     } else if (msg.type === "run_status") {
       const entry = state.activeMap.get(msg.run_id);
       if (entry) entry.run.status = msg.status;
