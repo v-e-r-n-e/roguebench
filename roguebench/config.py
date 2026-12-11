@@ -1,0 +1,215 @@
+"""Configuration, provider definitions, and benchmark suite settings for RogueBench."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+RUNTIME_DIR = Path(os.environ.get("ROGUEBENCH_RUNTIME_DIR", str(ROOT_DIR / "runtime")))
+DATA_DIR = Path(os.environ.get("ROGUEBENCH_DATA_DIR", str(ROOT_DIR / "data")))
+BIN_DIR = RUNTIME_DIR / "bin"
+SYSROOT_DIR = RUNTIME_DIR / "sysroot"
+GAMES_DIR = RUNTIME_DIR / "games"
+
+DEFAULT_FLARE_URL = os.environ.get("ROGUEBENCH_LLM_URL", "").strip()
+
+
+@dataclass
+class ModelSpec:
+    id: str
+    label: str
+    provider: str  # "openai_compat" | "flare" | "venice" | "anthropic" | "gemini"
+    base_url: str
+    model: str
+    api_key_env: str = ""
+    api_key_default: str = "not-needed"
+    supports_vision: bool = False
+    default_thinking: bool = False
+    temperature: float = 0.5
+    max_tokens: int = 1024
+
+    def resolve_api_key(self) -> str:
+        if self.api_key_env:
+            val = os.environ.get(self.api_key_env, "").strip()
+            if val:
+                return val
+        return self.api_key_default
+
+    def to_public_dict(self) -> dict:
+        if self.provider == "flare":
+            available = bool(self.base_url)
+        elif self.api_key_env:
+            available = bool(os.environ.get(self.api_key_env, "").strip())
+        else:
+            available = bool(self.base_url)
+        return {
+            "id": self.id,
+            "label": self.label,
+            "provider": self.provider,
+            "model": self.model,
+            "supports_vision": self.supports_vision,
+            "default_thinking": self.default_thinking,
+            "available": available,
+        }
+
+
+MODEL_PRESETS: dict[str, ModelSpec] = {
+    "venice": ModelSpec(
+        id="venice",
+        label="Venice AI (130+ Models)",
+        provider="venice",
+        base_url="https://api.venice.ai/api/v1",
+        model="gemini-4-neon",
+        api_key_env="VENICE_API_KEY",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=1024,
+    ),
+    "ds41-flash": ModelSpec(
+        id="ds41-flash",
+        label="DeepSeek-V4.1-Flash (Flare, Fast)",
+        provider="flare",
+        base_url=DEFAULT_FLARE_URL,
+        model="DeepSeek-V4.1-Flash",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=768,
+    ),
+    "ds41-flash-think": ModelSpec(
+        id="ds41-flash-think",
+        label="DeepSeek-V4.1-Flash (Flare, Thinking)",
+        provider="flare",
+        base_url=DEFAULT_FLARE_URL,
+        model="DeepSeek-V4.1-Flash",
+        supports_vision=True,
+        default_thinking=True,
+        temperature=0.6,
+        max_tokens=2048,
+    ),
+    "openrouter": ModelSpec(
+        id="openrouter",
+        label="OpenRouter (Any Model)",
+        provider="openai_compat",
+        base_url="https://openrouter.ai/api/v1",
+        model="deepseek/deepseek-chat",
+        api_key_env="OPENROUTER_API_KEY",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=1024,
+    ),
+    "openai": ModelSpec(
+        id="openai",
+        label="OpenAI API",
+        provider="openai_compat",
+        base_url="https://api.openai.com/v1",
+        model="gpt-5",
+        api_key_env="OPENAI_API_KEY",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=1024,
+    ),
+    "anthropic": ModelSpec(
+        id="anthropic",
+        label="Anthropic Claude API",
+        provider="anthropic",
+        base_url="https://api.anthropic.com/v1",
+        model="claude-sonnet-4-5",
+        api_key_env="ANTHROPIC_API_KEY",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=1024,
+    ),
+    "gemini": ModelSpec(
+        id="gemini",
+        label="Google Gemini API",
+        provider="gemini",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-2.5-flash",
+        api_key_env="GEMINI_API_KEY",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=1024,
+    ),
+    "fireworks": ModelSpec(
+        id="fireworks",
+        label="Fireworks AI",
+        provider="openai_compat",
+        base_url="https://api.fireworks.ai/inference/v1",
+        model="accounts/fireworks/models/deepseek-v3p1",
+        api_key_env="FIREWORKS_API_KEY",
+        supports_vision=False,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=1024,
+    ),
+}
+
+
+def load_custom_models() -> dict[str, ModelSpec]:
+    """Optionally merge custom models from models.json in repo root or data dir."""
+    merged = dict(MODEL_PRESETS)
+    for path in (ROOT_DIR / "models.json", DATA_DIR / "models.json"):
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text())
+                for item in raw if isinstance(raw, list) else raw.get("models", []):
+                    spec = ModelSpec(**item)
+                    merged[spec.id] = spec
+            except Exception:
+                pass
+    return merged
+
+
+@dataclass
+class RunConfig:
+    game: str
+    model_preset: str = "ds41-flash"
+    model_override: str | None = None
+    base_url_override: str | None = None
+    provider_override: str | None = None
+    api_key_env_override: str | None = None
+    enable_thinking: bool | None = None
+    vision: bool = False
+    max_steps: int = 250
+    seed: int | None = None
+    character_name: str = "RogueBot"
+    step_delay_ms: int = 60
+    history_window: int = 16
+    suite_id: str | None = None
+    extra: dict = field(default_factory=dict)
+
+    def resolve_model(self) -> ModelSpec:
+        presets = load_custom_models()
+        base = presets.get(self.model_preset, presets["ds41-flash"])
+        base_url = self.base_url_override or base.base_url
+        provider = self.provider_override or base.provider
+        if self.base_url_override and not self.provider_override:
+            if ":8000" in base_url and ("127.0.0.1" in base_url or "llm-hub" in base_url):
+                provider = "flare"
+            elif "venice.ai" in base_url:
+                provider = "venice"
+            else:
+                provider = "openai_compat"
+        return ModelSpec(
+            id=base.id,
+            label=f"{self.model_override or base.model}" + (" [think]" if (base.default_thinking if self.enable_thinking is None else self.enable_thinking) else ""),
+            provider=provider,
+            base_url=base_url,
+            model=self.model_override or base.model,
+            api_key_env=self.api_key_env_override if self.api_key_env_override is not None else base.api_key_env,
+            api_key_default=base.api_key_default,
+            supports_vision=base.supports_vision,
+            default_thinking=base.default_thinking if self.enable_thinking is None else self.enable_thinking,
+            temperature=base.temperature,
+            max_tokens=base.max_tokens,
+        )

@@ -1,0 +1,14 @@
+.git
+.claude
+.venv
+venv
+runtime
+data
+__pycache__
+*.pyc
+*.egg-info
+.DS_Store
+uv.lock
+tests
+cloudflare
+scripts

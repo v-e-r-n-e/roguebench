@@ -1,0 +1,425 @@
+"""FastAPI + WebSocket server for RogueBench public arena & password-protected /admin control room."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+
+from roguebench.config import RunConfig, load_custom_models
+from roguebench.games import ADAPTERS, list_adapters
+from roguebench.runner import RunManager
+from roguebench.storage import Storage
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+storage = Storage()
+manager = RunManager(storage)
+
+# Auth & rate-limiting state
+COOKIE_NAME = "rb_admin"
+SESSION_TTL_S = 14 * 24 * 3600
+_EPHEMERAL_SECRET = secrets.token_hex(32)
+_FAILED_LOGINS: dict[str, list[float]] = defaultdict(list)
+_VENICE_CACHE: dict[str, Any] = {"ts": 0.0, "models": []}
+
+
+def _admin_password() -> str:
+    return os.environ.get("ROGUEBENCH_ADMIN_PASSWORD", "").strip()
+
+
+def _session_secret() -> bytes:
+    val = os.environ.get("ROGUEBENCH_SESSION_SECRET", "").strip() or _EPHEMERAL_SECRET
+    return val.encode("utf-8")
+
+
+def _client_ip(request: Request) -> str:
+    for hdr in ("cf-connecting-ip", "x-forwarded-for"):
+        val = request.headers.get(hdr)
+        if val:
+            return val.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if request.headers.get("x-forwarded-proto", "").lower() == "https":
+        return True
+    if request.headers.get("cf-visitor", "").find('"https"') != -1:
+        return True
+    return False
+
+
+def _sign_session(exp: int) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"role": "admin", "exp": exp}).encode("utf-8")).decode("ascii")
+    sig = hmac.new(_session_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_session(token: str) -> bool:
+    if not token or "." not in token:
+        return False
+    payload, sig = token.rsplit(".", 1)
+    expected = hmac.new(_session_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
+        return data.get("role") == "admin" and int(data.get("exp", 0)) > int(time.time())
+    except Exception:
+        return False
+
+
+def _is_admin_request(request: Request) -> bool:
+    pw = _admin_password()
+    if not pw:
+        return False
+    # 1. Signed HttpOnly session cookie
+    cookie = request.cookies.get(COOKIE_NAME, "")
+    if cookie and _verify_session(cookie):
+        return True
+    # 2. Bearer token for CLI / scripts
+    auth = request.headers.get("authorization", "")
+    if auth.startswith("Bearer "):
+        supplied = auth[7:].strip()
+        if supplied and hmac.compare_digest(supplied, pw):
+            return True
+    return False
+
+
+def _require_admin(request: Request) -> None:
+    if not _admin_password():
+        raise HTTPException(
+            status_code=503,
+            detail="Admin access is disabled until ROGUEBENCH_ADMIN_PASSWORD is configured.",
+        )
+    if not _is_admin_request(request):
+        raise HTTPException(status_code=401, detail="Admin authentication required.")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    manager.bind_loop(asyncio.get_running_loop())
+    yield
+    manager.shutdown_all()
+
+
+app = FastAPI(title="RogueBench", version="0.2.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class StartRunRequest(BaseModel):
+    game: str
+    model_preset: str = "venice"
+    model_override: str | None = None
+    base_url_override: str | None = None
+    provider_override: str | None = None
+    enable_thinking: bool | None = None
+    vision: bool = False
+    max_steps: int = 250
+    seed: int | None = None
+    character_name: str = "RogueBot"
+    step_delay_ms: int = 60
+    extra: dict[str, Any] = {}
+
+
+class LaunchSuiteRequest(BaseModel):
+    games: list[str] = list(ADAPTERS.keys())
+    model_preset: str = "venice"
+    model_override: str | None = None
+    base_url_override: str | None = None
+    provider_override: str | None = None
+    enable_thinking: bool | None = None
+    vision: bool = False
+    max_steps: int = 250
+    seed: int | None = 42
+
+
+class ManualKeysRequest(BaseModel):
+    keys: str
+
+
+# -------------------- Public Spectator Routes --------------------
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page() -> HTMLResponse:
+    return HTMLResponse((STATIC_DIR / "admin.html").read_text(encoding="utf-8"))
+
+
+@app.get("/api/meta")
+def get_meta(request: Request) -> dict:
+    return {
+        "version": "0.2.0",
+        "public_mode": True,
+        "is_admin": _is_admin_request(request),
+        "admin_configured": bool(_admin_password()),
+        "games": list_adapters(),
+        "models": [m.to_public_dict() for m in load_custom_models().values()],
+    }
+
+
+@app.get("/api/runs")
+def get_runs(game: str | None = None, model: str | None = None, limit: int = 100) -> dict:
+    runs = storage.list_runs(game=game, model=model, limit=limit)
+    for r in runs:
+        h = manager.get_handle(r["id"])
+        if h and h.last_frame:
+            r["last_frame"] = h.last_frame
+    return {"runs": runs}
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(run_id: str) -> dict:
+    run = storage.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    h = manager.get_handle(run_id)
+    if h and h.last_frame:
+        run["last_frame"] = h.last_frame
+    return run
+
+
+@app.get("/api/runs/{run_id}/trace")
+def get_run_trace(run_id: str, offset: int = 0, limit: int = 2000) -> dict:
+    run = storage.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    trace = storage.load_trace(run_id, offset=offset, limit=limit)
+    return {"run": run, "trace": trace}
+
+
+@app.get("/api/runs/{run_id}/cast")
+def get_run_cast(run_id: str):
+    cast = storage.run_dir(run_id) / "session.cast"
+    if not cast.exists():
+        raise HTTPException(status_code=404, detail="Cast not found")
+    return FileResponse(str(cast), media_type="application/x-asciicast", filename=f"{run_id}.cast")
+
+
+@app.get("/api/leaderboard")
+def get_leaderboard() -> dict:
+    return storage.get_leaderboard()
+
+
+@app.websocket("/ws/live")
+async def ws_live(websocket: WebSocket) -> None:
+    await websocket.accept()
+    queue = manager.subscribe()
+    try:
+        await websocket.send_json({"type": "hello", "active": manager.active_runs()})
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=20.0)
+                await websocket.send_json(event)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        manager.unsubscribe(queue)
+
+
+# -------------------- Admin Auth & Control Routes --------------------
+
+
+@app.get("/api/admin/me")
+def admin_me(request: Request) -> dict:
+    return {
+        "authenticated": _is_admin_request(request),
+        "admin_configured": bool(_admin_password()),
+        "venice_configured": bool(os.environ.get("VENICE_API_KEY", "").strip()),
+    }
+
+
+@app.post("/api/admin/login")
+def admin_login(req: LoginRequest, request: Request, response: Response) -> dict:
+    pw = _admin_password()
+    if not pw:
+        raise HTTPException(status_code=503, detail="Admin password is not configured on this server.")
+
+    ip = _client_ip(request)
+    now = time.time()
+    recent = [ts for ts in _FAILED_LOGINS[ip] if now - ts < 300.0]
+    _FAILED_LOGINS[ip] = recent
+    if len(recent) >= 8:
+        raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again in 5 minutes.")
+
+    if not hmac.compare_digest(req.password or "", pw):
+        _FAILED_LOGINS[ip].append(now)
+        raise HTTPException(status_code=401, detail="Invalid password.")
+
+    _FAILED_LOGINS[ip].clear()
+    exp = int(now) + SESSION_TTL_S
+    token = _sign_session(exp)
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_S,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+    )
+    return {"authenticated": True}
+
+
+@app.post("/api/admin/logout")
+def admin_logout(response: Response) -> dict:
+    response.delete_cookie(key=COOKIE_NAME, path="/")
+    return {"authenticated": False}
+
+
+@app.get("/api/admin/venice/models")
+def admin_venice_models(request: Request, refresh: bool = False) -> dict:
+    _require_admin(request)
+    api_key = os.environ.get("VENICE_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="VENICE_API_KEY is not set on this server.")
+
+    now = time.time()
+    if not refresh and _VENICE_CACHE["models"] and (now - _VENICE_CACHE["ts"]) < 300.0:
+        return {"models": _VENICE_CACHE["models"], "cached": True}
+
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            r = client.get(
+                "https://api.venice.ai/api/v1/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            r.raise_for_status()
+            raw = r.json().get("data", [])
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Venice API error: {exc}") from exc
+
+    models = []
+    for m in raw:
+        mtype = m.get("type", "text")
+        if mtype not in ("text", "chat", ""):
+            continue
+        spec = m.get("model_spec") or {}
+        caps = spec.get("capabilities") or {}
+        models.append(
+            {
+                "id": m.get("id", ""),
+                "name": spec.get("name") or m.get("id", ""),
+                "context_tokens": spec.get("availableContextTokens") or 0,
+                "supports_vision": bool(caps.get("supportsVision")),
+                "supports_reasoning": bool(caps.get("supportsReasoning")),
+                "offline": bool(spec.get("offline")),
+            }
+        )
+    models = [m for m in models if m["id"] and not m["offline"]]
+    _VENICE_CACHE["ts"] = now
+    _VENICE_CACHE["models"] = models
+    return {"models": models, "cached": False}
+
+
+@app.post("/api/runs")
+def create_run(req: StartRunRequest, request: Request) -> dict:
+    _require_admin(request)
+    try:
+        cfg = RunConfig(
+            game=req.game,
+            model_preset=req.model_preset,
+            model_override=req.model_override or None,
+            base_url_override=req.base_url_override or None,
+            provider_override=req.provider_override or None,
+            enable_thinking=req.enable_thinking,
+            vision=req.vision,
+            max_steps=max(1, min(5000, req.max_steps)),
+            seed=req.seed,
+            character_name=req.character_name or "RogueBot",
+            step_delay_ms=max(0, min(2000, req.step_delay_ms)),
+            extra=req.extra,
+        )
+        run_id = manager.start_run(cfg)
+        return {"run_id": run_id, "run": storage.get_run(run_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/suites")
+def create_suite(req: LaunchSuiteRequest, request: Request) -> dict:
+    _require_admin(request)
+    games = [g for g in req.games if g in ADAPTERS]
+    if not games:
+        raise HTTPException(status_code=400, detail="No valid games selected.")
+    return manager.launch_suite(
+        games=games,
+        model_preset=req.model_preset,
+        model_override=req.model_override or None,
+        base_url_override=req.base_url_override or None,
+        provider_override=req.provider_override or None,
+        enable_thinking=req.enable_thinking,
+        vision=req.vision,
+        max_steps=max(1, min(5000, req.max_steps)),
+        seed=req.seed,
+    )
+
+
+@app.post("/api/runs/{run_id}/stop")
+def stop_run(run_id: str, request: Request) -> dict:
+    _require_admin(request)
+    return {"stopped": manager.stop_run(run_id)}
+
+
+@app.post("/api/runs/{run_id}/pause")
+def pause_run(run_id: str, request: Request) -> dict:
+    _require_admin(request)
+    return {"paused": manager.pause_run(run_id, True)}
+
+
+@app.post("/api/runs/{run_id}/resume")
+def resume_run(run_id: str, request: Request) -> dict:
+    _require_admin(request)
+    return {"resumed": manager.pause_run(run_id, False)}
+
+
+@app.post("/api/runs/{run_id}/keys")
+def send_keys(run_id: str, req: ManualKeysRequest, request: Request) -> dict:
+    _require_admin(request)
+    ok = manager.send_manual_keys(run_id, req.keys)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Active run not found")
+    return {"queued": True}
+
+
+@app.delete("/api/runs/{run_id}")
+def delete_run(run_id: str, request: Request) -> dict:
+    _require_admin(request)
+    manager.stop_run(run_id)
+    ok = storage.delete_run(run_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"deleted": True, "run_id": run_id}

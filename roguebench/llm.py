@@ -1,0 +1,282 @@
+"""Multi-provider LLM client (Flare DS4.1 Flash, OpenAI-compat, OpenRouter, Anthropic, Gemini)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from roguebench.config import ModelSpec
+from roguebench.pty_term import ScreenSnapshot
+
+
+ANSI_PALETTE = {
+    "black": (20, 22, 28),
+    "red": (224, 92, 92),
+    "green": (98, 209, 122),
+    "brown": (219, 173, 86),
+    "yellow": (245, 215, 110),
+    "blue": (96, 152, 240),
+    "magenta": (204, 122, 232),
+    "cyan": (86, 209, 219),
+    "white": (220, 224, 232),
+    "default": (220, 224, 232),
+}
+
+
+def render_screen_png_b64(snap: ScreenSnapshot) -> str:
+    """Render a terminal ScreenSnapshot to a compact base64 PNG for vision mode."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    cw, ch = 8, 15
+    img = Image.new("RGB", (snap.cols * cw + 12, snap.rows * ch + 12), (14, 16, 20))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    for y, spans in enumerate(snap.rich_rows):
+        x_col = 0
+        for sp in spans:
+            txt = sp.get("t", "")
+            fg = ANSI_PALETTE.get(sp.get("fg", "default"), (220, 224, 232))
+            bg = ANSI_PALETTE.get(sp.get("bg", ""), None)
+            if sp.get("r"):
+                fg, bg = (14, 16, 20), fg
+            if bg is not None:
+                draw.rectangle(
+                    [6 + x_col * cw, 6 + y * ch, 6 + (x_col + len(txt)) * cw, 6 + (y + 1) * ch],
+                    fill=bg,
+                )
+            draw.text((6 + x_col * cw, 6 + y * ch), txt, fill=fg, font=font)
+            x_col += len(txt)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+@dataclass
+class AgentDecision:
+    keys: str
+    thought: str
+    notes: str | None
+    reasoning: str
+    raw_content: str
+    latency_ms: int
+    prompt_tokens: int
+    completion_tokens: int
+    tok_per_s: float
+
+
+JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
+    """Robustly parse {"thought": ..., "keys": ..., "notes": ...} from model output."""
+    text = (raw_text or "").strip()
+    candidates: list[str] = []
+
+    m = JSON_BLOCK_RE.search(text)
+    if m:
+        candidates.append(m.group(1))
+    # Try first {...} span
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start : end + 1])
+
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and "keys" in obj:
+                keys = str(obj.get("keys", ""))
+                thought = str(obj.get("thought", "")).strip()
+                notes_val = obj.get("notes")
+                notes = str(notes_val).strip() if notes_val is not None and str(notes_val).strip() else None
+                return keys, thought, notes
+        except json.JSONDecodeError:
+            pass
+
+    # Regex fallback for slightly malformed JSON
+    km = re.search(r'"keys"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+    tm = re.search(r'"thought"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+    nm = re.search(r'"notes"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+    if km:
+        keys = bytes(km.group(1), "utf-8").decode("unicode_escape", errors="ignore")
+        thought = bytes(tm.group(1), "utf-8").decode("unicode_escape", errors="ignore") if tm else text[:200]
+        notes = bytes(nm.group(1), "utf-8").decode("unicode_escape", errors="ignore") if nm else None
+        return keys, thought, notes
+
+    # Last-resort fallback: look for KEYS: ... line
+    lm = re.search(r"KEYS:\s*(.+)", text, re.IGNORECASE)
+    if lm:
+        return lm.group(1).strip().strip("`'\""), text[:240], None
+
+    return "<SPACE>", f"[fallback parse] {text[:200]}", None
+
+
+class LLMClient:
+    """Synchronous HTTP client for Flare / OpenAI-compat / Anthropic / Gemini."""
+
+    def __init__(self, spec: ModelSpec, timeout: float = 90.0) -> None:
+        self.spec = spec
+        self.client = httpx.Client(timeout=timeout)
+
+    def close(self) -> None:
+        self.client.close()
+
+    def complete(
+        self,
+        system_prompt: str,
+        messages: list[dict],
+        enable_thinking: bool | None = None,
+        max_tokens: int | None = None,
+    ) -> AgentDecision:
+        thinking = self.spec.default_thinking if enable_thinking is None else enable_thinking
+        mtok = max_tokens or self.spec.max_tokens
+        if thinking and mtok < 1536:
+            mtok = 2048
+
+        t0 = time.perf_counter()
+        if self.spec.provider == "anthropic":
+            raw_content, reasoning, p_tok, c_tok = self._call_anthropic(system_prompt, messages, thinking, mtok)
+        else:
+            raw_content, reasoning, p_tok, c_tok = self._call_openai_compat(system_prompt, messages, thinking, mtok)
+        elapsed_s = max(0.001, time.perf_counter() - t0)
+        latency_ms = int(elapsed_s * 1000)
+        tok_per_s = round(c_tok / elapsed_s, 1) if c_tok > 0 else 0.0
+
+        keys, thought, notes = parse_agent_decision(raw_content)
+        # Keep key bursts bounded so an agent never spams 50 blind keys in a single turn
+        if len(keys) > 24:
+            keys = keys[:24]
+
+        return AgentDecision(
+            keys=keys,
+            thought=thought,
+            notes=notes,
+            reasoning=reasoning,
+            raw_content=raw_content,
+            latency_ms=latency_ms,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            tok_per_s=tok_per_s,
+        )
+
+    def _call_openai_compat(
+        self,
+        system_prompt: str,
+        messages: list[dict],
+        thinking: bool,
+        max_tokens: int,
+    ) -> tuple[str, str, int, int]:
+        url = self.spec.base_url.rstrip("/") + "/chat/completions"
+        api_key = self.spec.resolve_api_key()
+        headers = {"Content-Type": "application/json"}
+        if api_key and api_key != "not-needed":
+            headers["Authorization"] = f"Bearer {api_key}"
+        if "openrouter.ai" in url:
+            headers["HTTP-Referer"] = "https://github.com/roguebench"
+            headers["X-Title"] = "RogueBench"
+
+        full_messages = [{"role": "system", "content": system_prompt}, *messages]
+        payload: dict = {
+            "model": self.spec.model,
+            "messages": full_messages,
+            "temperature": self.spec.temperature,
+            "max_tokens": max_tokens,
+        }
+
+        # NVIDIA Flare requires chat_template_kwargs.enable_thinking (and rejects `thinking`)
+        if self.spec.provider == "flare":
+            payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
+        # Venice AI: disable default chat system prompt injection so strict JSON protocol holds
+        elif self.spec.provider == "venice" or "venice.ai" in url:
+            payload["venice_parameters"] = {
+                "include_venice_system_prompt": False,
+                "strip_thinking_response": False,
+            }
+            if thinking:
+                payload["reasoning_effort"] = "medium"
+
+        resp = self.client.post(url, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+        choice = data["choices"][0]["message"]
+        content = choice.get("content") or ""
+        reasoning = choice.get("reasoning_content") or choice.get("reasoning") or ""
+
+        # Some servers inline <think>...</think> into content
+        if not reasoning and "<think>" in content and "</think>" in content:
+            m = re.search(r"<think>(.*?)</think>(.*)", content, re.DOTALL)
+            if m:
+                reasoning = m.group(1).strip()
+                content = m.group(2).strip()
+
+        usage = data.get("usage") or {}
+        p_tok = int(usage.get("prompt_tokens") or 0)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        return content, reasoning, p_tok, c_tok
+
+    def _call_anthropic(
+        self,
+        system_prompt: str,
+        messages: list[dict],
+        thinking: bool,
+        max_tokens: int,
+    ) -> tuple[str, str, int, int]:
+        url = self.spec.base_url.rstrip("/") + "/messages"
+        api_key = self.spec.resolve_api_key()
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        anth_msgs = []
+        for msg in messages:
+            content = msg["content"]
+            if isinstance(content, list):
+                blocks = []
+                for part in content:
+                    if part.get("type") == "text":
+                        blocks.append({"type": "text", "text": part["text"]})
+                    elif part.get("type") == "image_url":
+                        b64 = part["image_url"]["url"].split(",", 1)[-1]
+                        blocks.append(
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": "image/png", "data": b64},
+                            }
+                        )
+                anth_msgs.append({"role": msg["role"], "content": blocks})
+            else:
+                anth_msgs.append({"role": msg["role"], "content": content})
+
+        payload: dict = {
+            "model": self.spec.model,
+            "system": [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
+            "messages": anth_msgs,
+            "max_tokens": max_tokens,
+        }
+        if thinking:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": min(1024, max_tokens - 256)}
+        else:
+            payload["temperature"] = self.spec.temperature
+
+        resp = self.client.post(url, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+        texts, thinkings = [], []
+        for blk in data.get("content", []):
+            if blk.get("type") == "text":
+                texts.append(blk.get("text", ""))
+            elif blk.get("type") == "thinking":
+                thinkings.append(blk.get("thinking", ""))
+        usage = data.get("usage") or {}
+        p_tok = int(usage.get("input_tokens") or 0)
+        c_tok = int(usage.get("output_tokens") or 0)
+        return "\n".join(texts), "\n".join(thinkings), p_tok, c_tok
