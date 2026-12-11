@@ -24,4 +24,4 @@ roguebench = "roguebench.cli:main"
 include = ["roguebench*"]
 
 [tool.setuptools.package-data]
-roguebench = ["static/*.html", "static/*.ttf"]
+roguebench = ["static/*.html", "static/*.ttf", "static/*.png"]
