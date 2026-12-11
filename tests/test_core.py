@@ -587,3 +587,9 @@ def test_screen_diff_and_index_pin_cap_and_500k_defaults(tmp_path):
     full_opened = wiki.build_prompt_context(opened_pages={"index": big_index})
     assert "truncated in auto-pin" not in full_opened
     assert big_index in full_opened
+
+    # Double-escaped JSON newlines are normalized while preserving backtick code spans
+    wiki.write_page("escaped", r"# Title\n- [[controls]]\n- literal `\n` kept")
+    page = wiki.read_page("escaped")
+    assert page is not None
+    assert page[1] == "# Title\n- [[controls]]\n- literal `\\n` kept"

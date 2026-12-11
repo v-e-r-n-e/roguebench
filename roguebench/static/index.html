@@ -1345,7 +1345,10 @@ function sortedWikiPages() {
 
 function renderWikiMarkdown(raw) {
   const existing = new Set(state.wikiPages.map(p => p.page));
-  const lines = String(raw || "").split("\n");
+  const normalized = String(raw || "").split("`").map((seg, i) =>
+    i % 2 === 0 ? seg.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n") : seg
+  ).join("`");
+  const lines = normalized.split("\n");
   return lines.map(line => {
     const escaped = escHtml(line).replace(/\[\[([^\]]+)\]\]/g, (_m, target) => {
       const clean = target.trim().replace(/\.md$/i, "");

@@ -11,6 +11,17 @@ SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._\- ]+")
 MAX_PINNED_INDEX_CHARS = 4096
 
 
+def clean_markdown_content(text: str) -> str:
+    """Unescape double-escaped JSON newlines (literal '\\n') outside backtick code spans."""
+    s = str(text)
+    if "\\n" not in s:
+        return s
+    parts = s.split("`")
+    for i in range(0, len(parts), 2):
+        parts[i] = parts[i].replace("\\r\\n", "\n").replace("\\n", "\n")
+    return "`".join(parts)
+
+
 def normalize_page_name(name: str) -> str | None:
     """Normalize an agent-supplied page name/path to a safe relative .md path.
 
@@ -62,7 +73,7 @@ class AgentWiki:
                 continue
             rel = p.relative_to(self.root).as_posix()
             try:
-                text = p.read_text(encoding="utf-8", errors="ignore")
+                text = clean_markdown_content(p.read_text(encoding="utf-8", errors="ignore"))
             except OSError:
                 continue
             first_line = ""
@@ -90,7 +101,7 @@ class AgentWiki:
         if not path.is_file():
             return None
         try:
-            return rel[:-3], path.read_text(encoding="utf-8", errors="ignore")
+            return rel[:-3], clean_markdown_content(path.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
             return None
 
@@ -100,7 +111,7 @@ class AgentWiki:
             return None
         rel, path = resolved
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(content), encoding="utf-8")
+        path.write_text(clean_markdown_content(content), encoding="utf-8")
         return rel[:-3]
 
     def append_page(self, name: str, content: str) -> str | None:
@@ -109,9 +120,9 @@ class AgentWiki:
             return None
         rel, path = resolved
         path.parent.mkdir(parents=True, exist_ok=True)
-        addition = str(content)
+        addition = clean_markdown_content(content)
         if path.exists():
-            existing = path.read_text(encoding="utf-8", errors="ignore")
+            existing = clean_markdown_content(path.read_text(encoding="utf-8", errors="ignore"))
             sep = "" if (not existing or existing.endswith("\n")) else "\n"
             path.write_text(existing + sep + addition, encoding="utf-8")
         else:
