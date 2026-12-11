@@ -17,15 +17,26 @@ from roguebench.storage import Storage
 def cmd_serve(args: argparse.Namespace) -> None:
     import os
     import uvicorn
+    from roguebench import server as rb_server
 
     if args.readonly:
         os.environ["ROGUEBENCH_READONLY"] = "1"
-    uvicorn.run(
-        "roguebench.server:app",
+
+    class _GracefulServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame) -> None:
+            # Close WebSockets and abort in-flight LLM calls immediately on SIGTERM/SIGINT
+            # so live runs get the full Railway shutdown window to save their games cleanly.
+            rb_server.begin_graceful_shutdown()
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(
+        rb_server.app,
         host=args.host,
         port=args.port,
         log_level="info",
+        timeout_graceful_shutdown=3,
     )
+    _GracefulServer(config).run()
 
 
 def cmd_run(args: argparse.Namespace) -> None:

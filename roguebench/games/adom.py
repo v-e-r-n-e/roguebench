@@ -76,14 +76,31 @@ class AdomAdapter(GameAdapter):
 
         if not term.is_alive():
             return self.has_save_file(run_dir)
-        # Clear any active look/menu modal, then invoke ADOM's Save ('S') and confirm ('y')
-        for seq in ("<ESC>", "Z", "<SPACE>", "S", "y", "<SPACE>", "<ENTER>"):
-            if not term.is_alive():
+        # Screen-aware save: dismiss modals without blindly pressing 'Z' (which casts spells in gameplay)
+        sent_save = False
+        for _ in range(12):
+            if not term.is_alive() or self.has_save_file(run_dir):
                 break
-            term.send_keys(seq, settle=0.12)
-            time.sleep(0.12)
+            snap = term.snapshot()
+            txt = snap.text
+            lower = txt.lower()
+            m_exit = re.search(r"\[([A-Za-z])\]\s*Exit", txt)
+            if "really want to save" in lower or "[y/n]" in lower or "(y/n)" in lower:
+                term.send_keys("y", settle=0.15)
+            elif m_exit:
+                term.send_keys(m_exit.group(1), settle=0.12)
+            elif "(more)" in lower or "[more]" in lower or "press space" in lower or "hit space" in lower:
+                term.send_keys("<SPACE>", settle=0.12)
+            elif "dv/pv:" in lower and "h:" in lower and not sent_save:
+                sent_save = True
+                term.send_keys("S", settle=0.15)
+            elif sent_save:
+                term.send_keys("<SPACE>", settle=0.12)
+            else:
+                term.send_keys("<ESC>", settle=0.12)
+            time.sleep(0.1)
         deadline = time.monotonic() + 3.0
-        while term.is_alive() and time.monotonic() < deadline:
+        while term.is_alive() and not self.has_save_file(run_dir) and time.monotonic() < deadline:
             term.send_keys("<SPACE>", settle=0.08)
             time.sleep(0.1)
         return self.has_save_file(run_dir)

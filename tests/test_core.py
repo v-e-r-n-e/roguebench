@@ -388,3 +388,63 @@ def test_backup_includes_wiki_and_compaction_log(tmp_path):
         names = set(tf.getnames())
     assert f"runs/{rid}/wiki/places/terinyo.md" in names
     assert f"runs/{rid}/compaction_log.jsonl" in names
+
+
+def test_wiki_ops_normalizes_object_and_list_shapes():
+    from roguebench.llm import _extract_wiki_ops
+
+    # Single-record {page, content} shape -> {controls: ...}
+    ops1 = _extract_wiki_ops({"wiki": {"write": {"page": "controls", "content": "Arrows move"}}})
+    assert ops1 == {"write": {"controls": "Arrows move"}}
+
+    # List of {page, content} records
+    ops2 = _extract_wiki_ops(
+        {"wiki": {"append": [{"title": "journal", "text": "Day 1"}, {"name": "places/town", "body": "Safe"}]}}
+    )
+    assert ops2 == {"append": {"journal": "Day 1", "places/town": "Safe"}}
+
+    # Literal placeholder key remapped to index
+    ops3 = _extract_wiki_ops({"wiki": {"write": {"page_name": "# Index"}}})
+    assert ops3 == {"write": {"index": "# Index"}}
+
+
+def test_thinking_truncation_recovery():
+    from roguebench.config import MODEL_PRESETS
+    from roguebench.llm import LLMClient
+
+    calls = []
+
+    class _MockClient(LLMClient):
+        def _call_openai_compat(self, system_prompt, messages, thinking, max_tokens):
+            calls.append((thinking, max_tokens))
+            if thinking:
+                # Simulate thinking exhausting max_tokens and returning empty content
+                return "", "Thinking deeply about moving west to (70,7)...", 500, 6144
+            return '{"thought":"Moving west","keys":"<LEFT>"}', "", 600, 30
+
+    client = _MockClient(MODEL_PRESETS["llm-hub-think"])
+    try:
+        dec = client.complete("sys", [{"role": "user", "content": "obs"}], enable_thinking=True)
+    finally:
+        client.close()
+
+    assert calls == [(True, 6144), (False, 768)]
+    assert dec.keys == "<LEFT>"
+    assert dec.thought == "Moving west"
+    assert dec.prompt_tokens == 1100
+    assert dec.completion_tokens == 6174
+
+
+def test_local_cursor_grid_in_observation():
+    lines = [""] * 25
+    lines[6] = " " * 70 + "^^^.^"
+    lines[7] = " " * 70 + "..@.."
+    lines[8] = " " * 70 + "o.~^^"
+    snap = ScreenSnapshot(
+        cols=80, rows=25, cursor_x=72, cursor_y=7,
+        lines=lines, rich_rows=[], screen_hash="h",
+    )
+    obs = snap.to_llm_observation()
+    assert "LOCAL VIEW AROUND CURSOR (72,7):" in obs
+    assert "70 71 72 73 74" in obs
+    assert "r07|" in obs and "@" in obs

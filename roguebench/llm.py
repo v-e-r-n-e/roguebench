@@ -89,19 +89,60 @@ def _extract_scratchpad_patch(obj: dict) -> dict[str, str] | None:
     return patch or None
 
 
+def _normalize_wiki_write_map(raw: Any) -> dict[str, str]:
+    """Accept either {page_name: content} or accidental [{page, content}] / {page, content} shapes."""
+    out: dict[str, str] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                out.update(_normalize_wiki_write_map(item))
+        return out
+    if not isinstance(raw, dict):
+        return out
+
+    # Detect single-record shape like {"page": "index", "content": "..."} or {"title": "...", "body": "..."}
+    lower_keys = {str(k).strip().lower(): k for k in raw.keys()}
+    page_keys = ("page", "page_name", "name", "path", "title")
+    body_keys = ("content", "body", "text", "markdown", "md")
+    pk = next((lower_keys[k] for k in page_keys if k in lower_keys), None)
+    bk = next((lower_keys[k] for k in body_keys if k in lower_keys), None)
+    if pk is not None and bk is not None and set(lower_keys.keys()).issubset(set(page_keys) | set(body_keys)):
+        pname = str(raw[pk] or "").strip()
+        pbody = raw[bk]
+        if pname and pbody is not None:
+            out[pname] = str(pbody)
+        return out
+
+    for k, v in raw.items():
+        if v is None:
+            continue
+        ks = str(k).strip()
+        if not ks:
+            continue
+        # Remap accidental literal placeholder keys to "index"
+        if ks.lower() in ("page_name", "optional_page"):
+            ks = "index"
+        out[ks] = str(v)
+    return out
+
+
 def _extract_wiki_ops(obj: dict) -> dict[str, Any] | None:
     w = obj.get("wiki")
     if not isinstance(w, dict):
         return None
     ops: dict[str, Any] = {}
-    if isinstance(w.get("write"), dict):
-        ops["write"] = {str(k): str(v) for k, v in w["write"].items() if v is not None}
-    if isinstance(w.get("append"), dict):
-        ops["append"] = {str(k): str(v) for k, v in w["append"].items() if v is not None}
+    if w.get("write") is not None:
+        wm = _normalize_wiki_write_map(w.get("write"))
+        if wm:
+            ops["write"] = wm
+    if w.get("append") is not None:
+        am = _normalize_wiki_write_map(w.get("append"))
+        if am:
+            ops["append"] = am
     if isinstance(w.get("read"), (list, str)):
         ops["read"] = [str(w["read"])] if isinstance(w["read"], str) else [str(x) for x in w["read"] if x]
-    if isinstance(w.get("delete"), list):
-        ops["delete"] = [str(x) for x in w["delete"] if x]
+    if isinstance(w.get("delete"), (list, str)):
+        ops["delete"] = [str(w["delete"])] if isinstance(w["delete"], str) else [str(x) for x in w["delete"] if x]
     return ops or None
 
 
@@ -198,14 +239,38 @@ class LLMClient:
     ) -> AgentDecision:
         thinking = self.spec.default_thinking if enable_thinking is None else enable_thinking
         mtok = max_tokens or self.spec.max_tokens
-        if thinking and mtok < 1536:
-            mtok = 2048
+        if thinking and mtok < 4096:
+            mtok = 6144
 
         t0 = time.perf_counter()
         if self.spec.provider == "anthropic":
             raw_content, reasoning, p_tok, c_tok = self._call_anthropic(system_prompt, messages, thinking, mtok)
         else:
             raw_content, reasoning, p_tok, c_tok = self._call_openai_compat(system_prompt, messages, thinking, mtok)
+
+        # If thinking mode exhausted max_tokens before emitting any JSON content, do one fast
+        # non-thinking recovery call so we never silently fall back to sending <SPACE>.
+        if not raw_content.strip() and thinking:
+            hint_tail = reasoning[-1200:].strip() if reasoning else ""
+            recovery_note = (
+                "Your previous response exhausted the thinking token budget before outputting JSON. "
+                "Based on the screen above"
+                + (f" and your notes:\n{hint_tail}\n" if hint_tail else ", ")
+                + "output ONLY the single valid JSON action object right now."
+            )
+            rec_msgs = [*messages, {"role": "user", "content": recovery_note}]
+            try:
+                if self.spec.provider == "anthropic":
+                    r_content, _, rp_tok, rc_tok = self._call_anthropic(system_prompt, rec_msgs, False, 768)
+                else:
+                    r_content, _, rp_tok, rc_tok = self._call_openai_compat(system_prompt, rec_msgs, False, 768)
+                p_tok += rp_tok
+                c_tok += rc_tok
+                if r_content.strip():
+                    raw_content = r_content
+            except Exception:
+                pass
+
         elapsed_s = max(0.001, time.perf_counter() - t0)
         latency_ms = int(elapsed_s * 1000)
         tok_per_s = round(c_tok / elapsed_s, 1) if c_tok > 0 else 0.0

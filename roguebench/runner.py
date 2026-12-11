@@ -117,21 +117,22 @@ Work out the game's menus, prompts and controls from what is on screen and from 
 
 AGENT_PROTOCOL = """
 OUTPUT FORMAT (STRICT JSON ONLY — NO EXTRA PROSE OUTSIDE JSON):
-Respond with a single JSON object:
+Keep internal reasoning concise so you always emit the final JSON object:
 {
   "thought": "1-2 concise sentences on what the screen shows and what you are doing next.",
   "keys": "<keystrokes to send, or \"\" if only reading/updating your wiki this turn>",
   "wiki": {
-    "write": {"page_name": "full markdown content (creates or replaces page)"},
-    "append": {"page_name": "markdown lines to append to a page"},
-    "read": ["page_name_1", "page_name_2"],
-    "delete": ["obsolete_page"]
+    "write": {"index": "# Index\\n- [[controls]]\\n- [[places/start]]"},
+    "append": {"controls": "- confirmed keybindings..."},
+    "read": ["controls"],
+    "delete": ["old_page"]
   }
 }
 
 PERSISTENT WIKI RULES:
 - You have an unbounded persistent Markdown wiki saved across turns, compactions, and restarts.
-- Organize it however you want: choose your own page names and nested folders (e.g. "index", "controls", "places/...", "items", "journal") and cross-reference pages with [[page_name]].
+- In "wiki.write" and "wiki.append", each JSON key IS the actual page name/path (e.g. "index", "controls", "places/village", "items", "journal") and its string value is the Markdown content. Never use literal placeholder keys like "page_name" or "content".
+- Organize it however you want with flat names or nested folders and cross-reference pages with [[other_page]].
 - There is no size limit on pages or number of pages. Every turn you see your wiki catalog (all page names, sizes, and previews). If you create a page named "index", it is automatically pinned in your context every turn; any pages you request via "wiki.read" appear on the next turn.
 - Omit "wiki" (or omit unused subkeys) whenever you do not need to read or edit pages.
 - You may send "keys": "" with "wiki.read" to consult pages before acting (up to 2 consecutive wiki-only turns).
@@ -149,15 +150,15 @@ COMPACTION_SYSTEM_PROMPT = """
 You are compacting older conversation history for an agent playing a terminal roguelike.
 Your job is two-fold:
 1. Produce a concise, factual rolling "summary" of what happened so far (goals, current location/situation, key discoveries, confirmed controls, mistakes to avoid).
-2. Consolidate any durable long-term knowledge from the compacted turns into the agent's unbounded Markdown wiki using "wiki" ops (write / append / delete), respecting whatever page structure the agent has already chosen (or starting a clean structure if empty).
+2. Consolidate any durable long-term knowledge from the compacted turns into the agent's unbounded Markdown wiki using "wiki" ops (write / append / delete), respecting whatever page structure the agent has already chosen (or starting a clean structure with "index" + topic pages if empty). Each key in "write"/"append" MUST be the real page name (never "page_name" or "content").
 
 Respond with STRICT JSON ONLY:
 {
   "summary": "Concise updated episode summary integrating the prior summary and the newly compacted turns.",
   "wiki": {
-    "write": {"optional_page": "full markdown"},
-    "append": {"optional_page": "markdown lines to append"},
-    "delete": ["optional_obsolete_page"]
+    "write": {"index": "# Index\\n- [[journal]]"},
+    "append": {"journal": "- key milestone..."},
+    "delete": ["obsolete_page"]
   }
 }
 Omit "wiki" (or unused subkeys) if no wiki update is needed.
@@ -267,19 +268,30 @@ class LiveRunHandle:
     manual_queue: list[str] = field(default_factory=list)
     manual_lock: threading.Lock = field(default_factory=threading.Lock)
     thread: threading.Thread | None = None
+    active_llm: LLMClient | None = None
     last_frame: dict | None = None
     last_stats: dict | None = None
     status: str = "starting"
 
+    def _abort_llm(self) -> None:
+        llm = self.active_llm
+        if llm is not None:
+            try:
+                llm.close()
+            except Exception:
+                pass
+
     def request_stop(self) -> None:
         self.stop_event.set()
         self.pause_event.clear()
+        self._abort_llm()
 
     def request_suspend(self) -> None:
         """Gracefully save the game to disk so the run can resume after restart/redeploy."""
         self.suspend_event.set()
         self.stop_event.set()
         self.pause_event.clear()
+        self._abort_llm()
 
     def set_paused(self, paused: bool) -> None:
         if paused:
@@ -573,6 +585,14 @@ class RunManager:
         h.enqueue_manual_keys(keys)
         return True
 
+    def request_suspend_all(self) -> None:
+        """Immediately signal all live runs to abort in-flight LLM calls and save to disk."""
+        with self._lock:
+            handles = list(self._handles.values())
+        for h in handles:
+            if h.thread and h.thread.is_alive():
+                h.request_suspend()
+
     def shutdown_all(self, save_for_resume: bool = True, join_timeout: float = 8.0) -> None:
         with self._lock:
             handles = list(self._handles.values())
@@ -624,6 +644,7 @@ class RunManager:
                 term.drain(idle_timeout=0.15, max_wait=1.0)
 
             llm = LLMClient(model)
+            handle.active_llm = llm
             system_prompt = (
                 SYSTEM_PROMPT.format(
                     name=adapter.name, version=adapter.version, cols=launch.cols, rows=launch.rows
@@ -844,11 +865,17 @@ class RunManager:
 
                 call_messages = history + [user_msg]
 
-                decision = llm.complete(
-                    system_prompt=system_prompt,
-                    messages=call_messages,
-                    enable_thinking=model.default_thinking,
-                )
+                try:
+                    decision = llm.complete(
+                        system_prompt=system_prompt,
+                        messages=call_messages,
+                        enable_thinking=model.default_thinking,
+                    )
+                except Exception:
+                    if handle.stop_event.is_set():
+                        current_step = step - 1
+                        break
+                    raise
 
                 # Check if suspend/stop arrived while waiting on the LLM HTTP response
                 if handle.stop_event.is_set():
@@ -1069,6 +1096,7 @@ class RunManager:
             )
             self.broadcast({"type": "run_error", "run_id": run_id, "error": str(exc)})
         finally:
+            handle.active_llm = None
             if llm is not None:
                 llm.close()
             if term is not None:

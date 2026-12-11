@@ -118,7 +118,7 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         supports_vision=True,
         default_thinking=True,
         temperature=0.6,
-        max_tokens=2048,
+        max_tokens=6144,
     ),
     "venice": ModelSpec(
         id="venice",
@@ -152,7 +152,7 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         supports_vision=True,
         default_thinking=True,
         temperature=0.6,
-        max_tokens=2048,
+        max_tokens=6144,
     ),
     "openrouter": ModelSpec(
         id="openrouter",

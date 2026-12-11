@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
@@ -33,6 +34,13 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 storage = Storage()
 backups = BackupManager(storage)
 manager = RunManager(storage, on_run_finished=lambda _rid, _st: backups.mark_dirty())
+SHUTDOWN_EVENT = threading.Event()
+
+
+def begin_graceful_shutdown() -> None:
+    """Called immediately on SIGTERM/SIGINT before Uvicorn waits on open WebSockets."""
+    SHUTDOWN_EVENT.set()
+    manager.request_suspend_all()
 
 # Auth & rate-limiting state
 COOKIE_NAME = "rb_admin"
@@ -280,15 +288,26 @@ def get_leaderboard() -> dict:
 async def ws_live(websocket: WebSocket) -> None:
     await websocket.accept()
     queue = manager.subscribe()
+    last_ping = time.monotonic()
     try:
         await websocket.send_json({"type": "hello", "active": manager.active_runs()})
-        while True:
+        while not SHUTDOWN_EVENT.is_set():
             try:
                 # Already-encoded JSON text, shared by every viewer (see RunManager.broadcast).
-                text = await asyncio.wait_for(queue.get(), timeout=20.0)
+                text = await asyncio.wait_for(queue.get(), timeout=0.5)
                 await websocket.send_text(text)
             except asyncio.TimeoutError:
-                await websocket.send_json({"type": "ping"})
+                if SHUTDOWN_EVENT.is_set():
+                    break
+                now = time.monotonic()
+                if now - last_ping >= 20.0:
+                    last_ping = now
+                    await websocket.send_json({"type": "ping"})
+        if SHUTDOWN_EVENT.is_set():
+            try:
+                await websocket.close(code=1012)
+            except Exception:
+                pass
     except (WebSocketDisconnect, Exception):
         pass
     finally:

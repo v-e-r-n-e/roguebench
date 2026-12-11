@@ -127,6 +127,37 @@ class ScreenSnapshot:
     def text(self) -> str:
         return "\n".join(self.lines)
 
+    def _local_cursor_grid(self, rx: int = 5, ry: int = 3) -> str:
+        """Render a compact, column-aligned coordinate window around the terminal cursor.
+
+        Purely terminal-level geometry (identical for every game): prevents BPE tokenizers
+        from miscounting runs of leading spaces on wide ASCII maps.
+        """
+        if not self.lines or self.cols <= 0 or self.rows <= 0:
+            return ""
+        cx = min(max(0, self.cursor_x), self.cols - 1)
+        cy = min(max(0, self.cursor_y), self.rows - 1)
+        x0 = max(0, cx - rx)
+        x1 = min(self.cols - 1, cx + rx)
+        y0 = max(0, cy - ry)
+        y1 = min(self.rows - 1, cy + ry)
+
+        non_space = 0
+        grid_rows: list[str] = []
+        for y in range(y0, y1 + 1):
+            line = self.lines[y] if y < len(self.lines) else ""
+            cells: list[str] = []
+            for x in range(x0, x1 + 1):
+                ch = line[x] if x < len(line) else " "
+                if ch != " ":
+                    non_space += 1
+                cells.append(f" {ch}" if ch != " " else "  ")
+            grid_rows.append(f"r{y:02d}|" + " ".join(cells).rstrip())
+        if non_space < 3:
+            return ""
+        header = "    " + " ".join(f"{x:2d}" for x in range(x0, x1 + 1))
+        return "\n".join([f"LOCAL VIEW AROUND CURSOR ({cx},{cy}):", header, *grid_rows])
+
     def to_llm_observation(self, include_row_numbers: bool = False) -> str:
         parts = [f"TERMINAL ({self.cols}x{self.rows}, cursor=({self.cursor_x},{self.cursor_y})):"]
         parts.append("```")
@@ -136,6 +167,9 @@ class ScreenSnapshot:
         else:
             parts.extend(self.lines)
         parts.append("```")
+        local_grid = self._local_cursor_grid()
+        if local_grid:
+            parts.append(local_grid)
         if self.hotkeys:
             # Plain text drops the bright/coloured letter that marks a menu option's key.
             parts.append(
