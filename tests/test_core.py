@@ -313,7 +313,11 @@ def test_provider_request_settings_and_claude_declines():
     chat = {"choices": [{"message": {"content": '{"keys": "P"}'}}], "usage": {}}
     sent, _ = payload_for("openai", False, chat)
     assert "max_tokens" not in sent and "temperature" not in sent
-    assert sent["max_completion_tokens"] == 1024 and sent["reasoning_effort"] == "minimal"
+    assert sent["max_completion_tokens"] == 1024 and sent["reasoning_effort"] == "low"
+    # Each OpenAI generation has its own lowest reasoning setting
+    for model, least in (("gpt-5", "minimal"), ("gpt-5-mini", "minimal"), ("gpt-5.5", "none"), ("gpt-5.4-mini", "none"), ("o3", "low")):
+        sent, _ = payload_for("openai", False, chat, model=model)
+        assert sent["reasoning_effort"] == least and "temperature" not in sent, model
     sent, _ = payload_for("openai", False, chat, model="gpt-4.1")
     assert "max_completion_tokens" in sent and sent["temperature"] == 0.5 and "reasoning_effort" not in sent
     sent, _ = payload_for("openrouter", False, chat)
@@ -404,6 +408,133 @@ def test_model_calls_wait_out_temporary_failures():
     with pytest.raises(RuntimeError, match="HTTP 502"):
         ask(c)
     assert time.monotonic() - t < 2
+
+
+def test_prompt_caching_per_provider(tmp_path):
+    import dataclasses
+    import sqlite3
+
+    from roguebench.config import MODEL_PRESETS
+    from roguebench.llm import LLMClient
+    from roguebench.storage import SCHEMA_SQL, Storage
+
+    class Reply:
+        status_code = 200
+
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+    history = [
+        {"role": "user", "content": "Step 1 | started"},
+        {"role": "assistant", "content": '{"thought":"go","keys":"P"}'},
+    ]
+    screen = {"role": "user", "content": "SCREEN"}
+    openai_reply = {
+        "choices": [{"message": {"content": '{"keys": "P"}'}}],
+        "usage": {"prompt_tokens": 5000, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 4096}},
+    }
+    claude_reply = {
+        "content": [{"type": "text", "text": '{"keys": "P"}'}],
+        "usage": {"input_tokens": 40, "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 300, "output_tokens": 9},
+    }
+
+    def send(key, messages, reply, model=None, cache_key="run-1"):
+        spec = MODEL_PRESETS[key]
+        if model:
+            spec = dataclasses.replace(spec, model=model)
+        client = LLMClient(spec)
+        client.cache_key = cache_key
+        sent = {}
+
+        def post(url, headers, json):
+            sent.update(json)
+            return Reply(reply)
+
+        client.client.post = post
+        decision = client.complete("system", messages, enable_thinking=False)
+        return sent, decision, client
+
+    # Claude: cache points on the system prompt and the end of the history, not the new screen
+    sent, decision, client = send("anthropic", [*history, screen], claude_reply)
+    assert sent["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert sent["messages"][-2]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert sent["messages"][-1]["content"] == "SCREEN"
+    assert sent["messages"][0]["content"] == "Step 1 | started"
+    # The prompt size counts cached tokens too, so compaction still triggers
+    assert decision.prompt_tokens == 4340
+    assert (client.cache_read_tokens, client.cache_write_tokens) == (4000, 300)
+    # The caller's history is left as it was
+    assert history[1]["content"] == '{"thought":"go","keys":"P"}'
+    # A first step has no history to mark
+    sent, _, _ = send("anthropic", [screen], claude_reply)
+    assert sent["messages"] == [{"role": "user", "content": "SCREEN"}]
+
+    # OpenAI before gpt-5.6 caches on its own; a per-run key keeps a run on the same cache
+    sent, decision, client = send("openai", [*history, screen], openai_reply, model="gpt-5.5")
+    assert sent["prompt_cache_key"] == "run-1"
+    assert "cache_control" not in str(sent) and "prompt_cache" not in str(sent["messages"])
+    assert "prompt_cache_options" not in sent
+    assert decision.prompt_tokens == 5000 and client.cache_read_tokens == 4096
+
+    # gpt-5.6 and later: explicit marks on the system prompt, the end of the history, and where
+    # the previous step's history ended (OpenAI only checks marked points), never the screen
+    longer = [*history, {"role": "user", "content": "Step 2 | moved"}, {"role": "assistant", "content": '{"keys":"l"}'}]
+    for model in ("gpt-6.2-sol", "gpt-5.6-terra"):
+        sent, _, _ = send("openai", [*longer, screen], openai_reply, model=model)
+        mark = {"mode": "explicit"}
+        msgs = sent["messages"]
+        assert sent["prompt_cache_options"] == {"mode": "explicit"}
+        assert msgs[0]["role"] == "system" and msgs[0]["content"][0]["prompt_cache_breakpoint"] == mark
+        assert msgs[-2]["content"][-1]["prompt_cache_breakpoint"] == mark  # this step's history
+        assert msgs[-4]["content"][-1]["prompt_cache_breakpoint"] == mark  # the last step's
+        assert msgs[-1]["content"] == "SCREEN" and msgs[1]["content"] == "Step 1 | started"
+
+    # A newer model that rejects the lowest reasoning setting: retry with the lowest it lists
+    spec = dataclasses.replace(MODEL_PRESETS["openai"], model="gpt-7-nova")
+    client = LLMClient(spec)
+    efforts = []
+
+    class Bad(Reply):
+        status_code = 400
+        text = ""
+        reason_phrase = ""
+        headers = {}
+
+    def post(url, headers, json):
+        efforts.append(json["reasoning_effort"])
+        if json["reasoning_effort"] == "low":
+            return Bad({"error": {"message": "Unsupported value: 'reasoning_effort' does not support 'low' with this model. Supported values are: 'medium', 'high'."}})
+        return Reply(openai_reply)
+
+    client.client.post = post
+    assert client.complete("system", [screen], enable_thinking=False).keys == "P"
+    assert client.complete("system", [screen], enable_thinking=False).keys == "P"
+    assert efforts == ["low", "medium", "medium"]  # remembered after the first refusal
+
+    # Claude through OpenRouter needs the marks; other OpenRouter models don't get them
+    sent, _, _ = send("openrouter", [*history, screen], openai_reply, model="anthropic/claude-sonnet-5.5")
+    assert sent["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert sent["messages"][-2]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert sent["messages"][-1]["content"] == "SCREEN"
+    for key in ("openrouter", "gemini", "ds41-flash"):
+        sent, _, client = send(key, [*history, screen], {**openai_reply, "usage": {"prompt_tokens": 10, "prompt_cache_hit_tokens": 7}})
+        assert "cache_control" not in str(sent) and "prompt_cache_key" not in sent
+        assert client.cache_read_tokens == 7  # DeepSeek's own name for it
+
+    # The run record gains the cache totals, also on a database made before they existed
+    db = tmp_path / "old" / "roguebench.db"
+    db.parent.mkdir()
+    before = "\n".join(line for line in SCHEMA_SQL.splitlines() if "cache_" not in line)
+    with sqlite3.connect(db) as conn:
+        conn.executescript(before)
+        assert "cache_read_tokens" not in {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    Storage(tmp_path / "old")
+    with sqlite3.connect(db) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    assert {"cache_read_tokens", "cache_write_tokens"} <= cols
 
 
 def test_agent_wiki_unbounded_and_safe(tmp_path):

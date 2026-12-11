@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS runs (
     won INTEGER NOT NULL DEFAULT 0,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     avg_latency_ms REAL NOT NULL DEFAULT 0.0,
     avg_tok_per_s REAL NOT NULL DEFAULT 0.0,
     stuck_steps INTEGER NOT NULL DEFAULT 0,
@@ -100,6 +102,10 @@ class Storage:
                 conn.execute("ALTER TABLE runs ADD COLUMN agent_id TEXT")
             if "attempt_num" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN attempt_num INTEGER NOT NULL DEFAULT 1")
+            # Prompt-cache totals (input tokens read from / written to the provider's cache)
+            for col in ("cache_read_tokens", "cache_write_tokens"):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_agent ON runs(agent_id, attempt_num)")
             # Mark any orphaned 'running' runs from a prior crash as stopped
             conn.execute(

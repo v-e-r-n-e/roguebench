@@ -867,6 +867,7 @@ class RunManager:
                 term.drain(idle_timeout=0.15, max_wait=1.0)
 
             llm = LLMClient(model)
+            llm.cache_key = run_id
             handle.active_llm = llm
             system_prompt = (
                 SYSTEM_PROMPT.format(
@@ -906,6 +907,9 @@ class RunManager:
                 no_effect_keys: list[str] = list(ckpt.get("no_effect_keys") or [])
                 total_prompt_tok = int(ckpt.get("total_prompt_tok") or 0)
                 total_comp_tok = int(ckpt.get("total_comp_tok") or 0)
+                # Cache totals from before this session; llm counts this session's own
+                llm.cache_read_tokens = int(ckpt.get("total_cache_read_tok") or 0)
+                llm.cache_write_tokens = int(ckpt.get("total_cache_write_tok") or 0)
                 latencies: list[int] = list(ckpt.get("latencies") or [])
                 tps_samples: list[float] = list(ckpt.get("tps_samples") or [])
                 last_action_summary = "Session resumed from saved game after restart."
@@ -1222,6 +1226,8 @@ class RunManager:
                     won=int(post_stats.won),
                     prompt_tokens=total_prompt_tok,
                     completion_tokens=total_comp_tok,
+                    cache_read_tokens=llm.cache_read_tokens,
+                    cache_write_tokens=llm.cache_write_tokens,
                     avg_latency_ms=round(sum(latencies) / len(latencies), 1) if latencies else 0.0,
                     avg_tok_per_s=round(sum(tps_samples) / len(tps_samples), 1) if tps_samples else 0.0,
                     stuck_steps=stuck_steps,
@@ -1245,6 +1251,8 @@ class RunManager:
                         "no_effect_keys": no_effect_keys,
                         "total_prompt_tok": total_prompt_tok,
                         "total_comp_tok": total_comp_tok,
+                        "total_cache_read_tok": llm.cache_read_tokens,
+                        "total_cache_write_tok": llm.cache_write_tokens,
                         "latencies": latencies[-200:],
                         "tps_samples": tps_samples[-200:],
                     },
@@ -1351,6 +1359,11 @@ class RunManager:
                 won=int(final_stats.won),
                 prompt_tokens=total_prompt_tok,
                 completion_tokens=total_comp_tok,
+                **(
+                    {"cache_read_tokens": llm.cache_read_tokens, "cache_write_tokens": llm.cache_write_tokens}
+                    if llm is not None
+                    else {}
+                ),
             )
             if handle.agent_id:
                 self.storage.update_agent(handle.agent_id)

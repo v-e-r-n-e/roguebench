@@ -311,6 +311,43 @@ RETRY_BUDGET_S = 300.0
 RETRY_MAX_DELAY_S = 30.0
 
 
+CACHE_POINT = {"type": "ephemeral"}
+# OpenAI's own mark, on gpt-5.6 and later (earlier models cache on their own and take no marks)
+OPENAI_CACHE_MARK = ("prompt_cache_breakpoint", {"mode": "explicit"})
+
+
+def _cache_history(
+    messages: list[dict],
+    mark: tuple[str, Any] = ("cache_control", CACHE_POINT),
+    back: tuple[int, ...] = (2,),
+) -> list[dict]:
+    """Mark the end of the history (the message before the new one) as a cache point.
+
+    Each step's prompt is the history plus a new message with the screen, and the history
+    only grows between compactions. With a cache point at its end, the next step reads all
+    of it from the cache and pays full price only for what is new. Claude finds the previous
+    step's entry by itself; OpenAI only checks the points marked, so it also needs a mark
+    where the last step's history ended, two messages earlier (back=(2, 4)). Works on both
+    Anthropic content blocks and OpenAI-style content parts."""
+    out = list(messages)
+    for n in back:
+        if len(out) < n:
+            continue
+        msg = out[-n]
+        content = msg["content"]
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else [dict(p) for p in content]
+        if not parts or (parts[-1].get("type") == "text" and not parts[-1].get("text")):
+            continue
+        parts[-1][mark[0]] = mark[1]
+        out[-n] = {**msg, "content": parts}
+    return out
+
+
+def _openai_takes_cache_marks(model: str) -> bool:
+    m = re.match(r"gpt-(\d+)(?:\.(\d+))?", model)
+    return bool(m) and (int(m.group(1)), int(m.group(2) or 0)) >= (5, 6)
+
+
 def _retry_after(resp: httpx.Response) -> float | None:
     try:
         return min(60.0, max(1.0, float(resp.headers.get("retry-after", ""))))
@@ -327,11 +364,28 @@ class LLMClient:
         self.retry_budget_s = RETRY_BUDGET_S
         self.retry_base_s = 2.0
         self._closed = threading.Event()
+        # Prompt caching. cache_key keeps one run's requests on the same OpenAI cache; the
+        # totals count every call this client makes, for the run's record and its cost.
+        self.cache_key: str | None = None
+        self.cache_read_tokens = 0
+        self.cache_write_tokens = 0
+        # The lowest reasoning_effort an OpenAI model turned out to accept, once one refuses ours
+        self._effort_floor: str | None = None
 
     def close(self) -> None:
         # Stopping or suspending a run closes the client; that also ends any retry wait.
         self._closed.set()
         self.client.close()
+
+    def _least_effort(self) -> str:
+        """The lowest reasoning_effort this OpenAI model accepts: gpt-5 takes "minimal",
+        gpt-5.1 to 5.x "none", gpt-6 and the o-series "low"."""
+        if self._effort_floor:
+            return self._effort_floor
+        m = self.spec.model
+        if re.match(r"gpt-5(-|$)", m):
+            return "minimal"
+        return "none" if m.startswith("gpt-5.") else "low"
 
     def _post(self, url: str, headers: dict, payload: dict) -> httpx.Response:
         """POST, waiting out temporary failures with backoff (2, 4, 8, 16, then 30 s) for up
@@ -457,20 +511,39 @@ class LLMClient:
             headers["X-Title"] = "RogueBench"
 
         full_messages = [{"role": "system", "content": system_prompt}, *messages]
+        # Gemini, DeepSeek, Fireworks and OpenAI's models before gpt-5.6 cache a repeated prompt
+        # start on their own. Claude through OpenRouter caches only where the request marks it,
+        # as on Anthropic; gpt-5.6 and later get their own marks below.
+        if "openrouter.ai" in self.spec.base_url and self.spec.model.startswith("anthropic/"):
+            full_messages = [
+                {"role": "system", "content": [{"type": "text", "text": system_prompt, "cache_control": CACHE_POINT}]},
+                *_cache_history(messages),
+            ]
         payload: dict = {
             "model": self.spec.model,
             "messages": full_messages,
             "temperature": self.spec.temperature,
             "max_tokens": max_tokens,
         }
-        # OpenAI's own API wants max_completion_tokens, and its reasoning models (gpt-5, o-series)
-        # take only the default temperature. Their reasoning counts against the token limit, so
-        # keep it minimal unless thinking is on.
+        # OpenAI's own API wants max_completion_tokens, and its reasoning models (gpt-5 and later,
+        # o-series) take only the default temperature. Their reasoning counts against the token
+        # limit, so keep it to the least the model allows unless thinking is on.
         if "api.openai.com" in self.spec.base_url:
             payload["max_completion_tokens"] = payload.pop("max_tokens")
-            if re.match(r"(gpt-5|o\d)", self.spec.model):
+            if re.match(r"(gpt-[5-9]|o\d)", self.spec.model):
                 payload.pop("temperature")
-                payload["reasoning_effort"] = "medium" if thinking else "minimal"
+                payload["reasoning_effort"] = "medium" if thinking else self._least_effort()
+            if self.cache_key:
+                payload["prompt_cache_key"] = self.cache_key
+            # gpt-5.6 and later put their automatic cache point at the end of the latest user
+            # message: here the new screen, so it would never be read back. Mark the system
+            # prompt and the end of the history instead, and switch the automatic one off.
+            if _openai_takes_cache_marks(self.spec.model):
+                payload["prompt_cache_options"] = {"mode": "explicit"}
+                payload["messages"] = [
+                    {"role": "system", "content": [{"type": "text", "text": system_prompt, OPENAI_CACHE_MARK[0]: OPENAI_CACHE_MARK[1]}]},
+                    *_cache_history(messages, OPENAI_CACHE_MARK, back=(2, 4)),
+                ]
 
         # NVIDIA Flare requires chat_template_kwargs.enable_thinking (and rejects `thinking`)
         if self.spec.provider == "flare":
@@ -484,7 +557,16 @@ class LLMClient:
             if thinking:
                 payload["reasoning_effort"] = "medium"
 
-        resp = self._post(url, headers, payload)
+        try:
+            resp = self._post(url, headers, payload)
+        except RuntimeError as exc:
+            # A model newer than _least_effort knows: retry once with the lowest setting it lists
+            allowed = re.search(r"reasoning_effort.*Supported values are: (.*?)\.?$", str(exc))
+            if not (allowed and "reasoning_effort" in payload and not thinking):
+                raise
+            self._effort_floor = re.findall(r"'([a-z]+)'", allowed.group(1))[0]
+            payload["reasoning_effort"] = self._effort_floor
+            resp = self._post(url, headers, payload)
         data = resp.json()
 
         choice = data["choices"][0]["message"]
@@ -499,8 +581,11 @@ class LLMClient:
                 content = m.group(2).strip()
 
         usage = data.get("usage") or {}
-        p_tok = int(usage.get("prompt_tokens") or 0)
+        p_tok = int(usage.get("prompt_tokens") or 0)  # includes cached tokens
         c_tok = int(usage.get("completion_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or {}
+        self.cache_read_tokens += int(details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+        self.cache_write_tokens += int(details.get("cache_write_tokens") or 0)
         return content, reasoning, p_tok, c_tok
 
     def _call_anthropic(
@@ -539,8 +624,8 @@ class LLMClient:
 
         payload: dict = {
             "model": self.spec.model,
-            "system": [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
-            "messages": anth_msgs,
+            "system": [{"type": "text", "text": system_prompt, "cache_control": CACHE_POINT}],
+            "messages": _cache_history(anth_msgs),
             "max_tokens": max_tokens,
         }
         # Current Claude models reject `temperature` and fixed thinking budgets, and think
@@ -566,7 +651,13 @@ class LLMClient:
             elif blk.get("type") == "thinking":
                 thinkings.append(blk.get("thinking", ""))
         usage = data.get("usage") or {}
-        p_tok = int(usage.get("input_tokens") or 0)
+        # input_tokens leaves out what was read from or written to the cache. Count all of it,
+        # as the other providers do, so compaction still triggers on the real prompt size.
+        read = int(usage.get("cache_read_input_tokens") or 0)
+        write = int(usage.get("cache_creation_input_tokens") or 0)
+        self.cache_read_tokens += read
+        self.cache_write_tokens += write
+        p_tok = int(usage.get("input_tokens") or 0) + read + write
         c_tok = int(usage.get("output_tokens") or 0)
         if data.get("stop_reason") == "refusal" and not any(t.strip() for t in texts):
             # A decline is a 200 with no text. Say so in the trace instead of a silent <SPACE>.
