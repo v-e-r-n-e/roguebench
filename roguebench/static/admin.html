@@ -509,6 +509,32 @@
         </section>
       </div>
 
+      <!-- Storage backups (Cloudflare R2) -->
+      <section class="win" style="margin-bottom:24px;">
+        <h2 class="win-label">Storage backups</h2>
+        <span class="win-label right" id="backupCount"></span>
+        <p class="prose win-intro" id="backupSub">Consistent SQLite VACUUM INTO snapshots + traces and .cast recordings backed up to Cloudflare R2.</p>
+        <div class="form-foot" style="margin-top:0;margin-bottom:16px;">
+          <a class="btn" href="/api/admin/backups/download">Download .tar.gz</a>
+          <button class="btn btn-go" id="backupNowBtn" type="button">Back up to R2 now</button>
+        </div>
+        <div id="backupMsg" class="msg" role="status" style="display:none;margin-top:0;margin-bottom:16px;"></div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>R2 snapshot</th>
+                <th class="num">Size</th>
+                <th>Uploaded (UTC)</th>
+              </tr>
+            </thead>
+            <tbody id="backupsBody">
+              <tr><td colspan="3" class="empty-note">Loading R2 backups...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- Run history -->
       <section class="win">
         <h2 class="win-label">Recorded runs</h2>
@@ -603,7 +629,7 @@ async function boot() {
 
   meta = await api("/api/meta");
   renderLauncher();
-  await refreshRuns();
+  await Promise.all([refreshRuns(), refreshBackups()]);
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(refreshRuns, 4000);
 }
@@ -873,6 +899,61 @@ document.addEventListener("keydown", (e) => {
   const inp = e.target.closest && e.target.closest("input[data-keys-for]");
   if (inp && e.key === "Enter") sendKeys(inp.dataset.keysFor);
 });
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function refreshBackups() {
+  const tbody = $("backupsBody");
+  const sub = $("backupSub");
+  try {
+    const data = await api("/api/admin/backups");
+    const st = data.status || {};
+    if (st.r2_configured) {
+      sub.textContent = `Bucket ${st.bucket}: auto-backups every ${st.interval_hours}h and after completed runs (keeps ${st.keep_snapshots} snapshots).`;
+    } else {
+      sub.textContent = "Cloudflare R2 is not configured on this host; local .tar.gz download is still available.";
+    }
+    const objs = data.objects || [];
+    $("backupCount").textContent = `${objs.length} objects`;
+    if (!objs.length) {
+      tbody.innerHTML = `<tr><td colspan="3" class="empty-note">${st.r2_configured ? "No R2 snapshots yet." : "R2 not configured."}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = objs.slice(0, 20).map(o => `
+      <tr>
+        <td class="fg-white">${esc(o.key)}</td>
+        <td class="num">${esc(fmtBytes(o.size))}</td>
+        <td>${esc(o.last_modified)}</td>
+      </tr>
+    `).join("");
+  } catch (ex) {
+    tbody.innerHTML = `<tr><td colspan="3" class="list-note err">${esc(ex.message)}</td></tr>`;
+  }
+}
+
+$("backupNowBtn").onclick = async () => {
+  const btn = $("backupNowBtn");
+  const msg = $("backupMsg");
+  btn.disabled = true;
+  btn.textContent = "Backing up...";
+  msg.style.display = "none";
+  try {
+    const res = await api("/api/admin/backups/now", { method: "POST" });
+    const b = res.backup;
+    showMsg(msg, "ok", `Uploaded ${esc(b.key)} (${esc(fmtBytes(b.archive_bytes))}, ${esc(b.run_count)} runs, SQLite integrity ok).`);
+    await refreshBackups();
+  } catch (ex) {
+    showMsg(msg, "err", esc(ex.message));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Back up to R2 now";
+  }
+};
 
 $("refreshRunsBtn").onclick = refreshRuns;
 boot();

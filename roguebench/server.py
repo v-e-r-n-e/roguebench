@@ -18,9 +18,10 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
+from roguebench.backup import BackupManager, build_backup_archive, list_r2_backups, r2_configured
 from roguebench.config import RunConfig, load_custom_models
 from roguebench.games import ADAPTERS, list_adapters
 from roguebench.runner import RunManager
@@ -29,7 +30,8 @@ from roguebench.storage import Storage
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 storage = Storage()
-manager = RunManager(storage)
+backups = BackupManager(storage)
+manager = RunManager(storage, on_run_finished=lambda _rid, _st: backups.mark_dirty())
 
 # Auth & rate-limiting state
 COOKIE_NAME = "rb_admin"
@@ -116,7 +118,9 @@ def _require_admin(request: Request) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     manager.bind_loop(asyncio.get_running_loop())
+    backups.start()
     yield
+    backups.stop()
     manager.shutdown_all()
 
 
@@ -422,4 +426,49 @@ def delete_run(run_id: str, request: Request) -> dict:
     ok = storage.delete_run(run_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Run not found")
+    backups.mark_dirty()
     return {"deleted": True, "run_id": run_id}
+
+
+@app.get("/api/admin/backups")
+def admin_list_backups(request: Request) -> dict:
+    _require_admin(request)
+    items = []
+    list_err = ""
+    if r2_configured():
+        try:
+            items = list_r2_backups(limit=100)
+        except Exception as exc:
+            list_err = str(exc)
+    return {
+        "status": backups.status(),
+        "objects": items,
+        "list_error": list_err,
+    }
+
+
+@app.post("/api/admin/backups/now")
+def admin_backup_now(request: Request) -> dict:
+    _require_admin(request)
+    try:
+        res = backups.run_backup_now(reason="manual")
+        return {"ok": True, "backup": res}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/backups/download")
+def admin_backup_download(request: Request):
+    import tempfile
+
+    _require_admin(request)
+    ts_slug = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    with tempfile.TemporaryDirectory(prefix="rb_dl_") as td:
+        archive = Path(td) / f"roguebench-{ts_slug}.tar.gz"
+        build_backup_archive(storage, archive)
+        data = archive.read_bytes()
+    return StreamingResponse(
+        iter([data]),
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="roguebench-{ts_slug}.tar.gz"'},
+    )
