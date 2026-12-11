@@ -1,7 +1,7 @@
 # Agent behaviour
 
 What models did in live runs, and the harness bugs those runs exposed. Runs are named by their
-run ID.
+run ID. The [ADOM loop audit](adom-loops.md) covers all nine hosted traces and a local pilot.
 
 ## The harness is the same for every game
 
@@ -42,16 +42,14 @@ Two generic fixes followed:
 **Before the cave, the run was going well.** The model found the village, reached level 6 and
 won several fights.
 
-**In the cave, it got lost.** At step 660 it went into a random cave (`UCa`), and spent the
-next 120+ steps walking back and forth looking for stairs down:
+**In the cave, it got lost.** It entered `UCa` at step 660 and stayed through step 820.
 - It kept away from a monster across the water to the west, where the unexplored part of the
   map was.
 - It hunted for stairs up that weren't where it arrived.
 - It twice turned down the game's prompt to leave the area.
 
-**Being lost made every step slow.** When unsure, the model thought for 13,000–23,000
-characters before each move, probably hitting its thinking limit. That took 25–40 seconds. In
-the cave the median step was 8.9 seconds, against under 3 seconds earlier in the run.
+**Decisions slowed down.** Across the full trace the median model latency was 9.2 seconds
+in the cave and 1.8 seconds earlier in the run.
 
 **Two causes:**
 
@@ -66,9 +64,8 @@ the cave the median step was 8.9 seconds, against under 3 seconds earlier in the
    - [The terminal parser](../roguebench/pty_term.py) now writes `bright brown '@' at (76,10)`.
 2. **It forgets its own conclusions.** This is mostly the model's own weakness, which the
    benchmark should show.
-   - Each step, the model sees the screen, its notes, and a one-line summary of each earlier
-     move. The reasoning behind each move (about 6,000 tokens) is thrown away, so whatever it
-     worked out has to be worked out again.
+   - In this run the model saw the screen, its notes and a short summary of each earlier
+     move. The default history now holds at most 16 decisions.
    - In the 123 steps after entering the cave, it debated whether the blue `=` tiles were
      water in 40 steps, and where the stairs up were in 25.
    - At step 769 it worked out that `UCa` is an "unremarkable cave", not the Caverns of Chaos.
@@ -100,7 +97,8 @@ attempt to extract its reasoning. See [Providers](providers.md#anthropic).
 
 ## How far models got
 
-All nine runs on 2026-12-11 were DeepSeek runs on ADOM, and none got below the first dungeon
-level. The best reached character level 6. The longest recorded 1,880 turns, though ADOM's
-adapter counts one per step when the turn counter isn't on screen. A typical human win takes
-about 120,000 turns; see [Human baselines](human-baselines.md).
+The best of the nine hosted DeepSeek runs on 2026-12-11 reached character level 6.
+The old adapter inferred depth for named areas and counted decisions when the game turn
+counter was hidden. Those values cannot establish dungeon depth or support a comparison
+with [human game turns](human-baselines.md). The current adapter requires numbered depth
+and reports missing turn telemetry in benchmark results.

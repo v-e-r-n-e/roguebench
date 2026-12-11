@@ -13,6 +13,7 @@ availability change often, so check them again before relying on them.
 | [Costs](costs.md) | What a run costs on each model, what longer runs would cost, how other benchmarks compare, and the cheapest way to buy Claude tokens |
 | [Providers](providers.md) | Prompt caching on each provider (measured), and each provider's API quirks |
 | [Agent behaviour](agent-behaviour.md) | What we saw models do in live runs, and the harness bugs those runs exposed |
+| [ADOM loop audit](adom-loops.md) | Which decisions went to menus, revisiting the cave and paging through combat messages |
 | [Operations](operations.md) | Deploying, restarts, the key proxy, backups and streaming capacity |
 
 The human-game data and the analysis script live in [`research/humans/`](../research/humans/).

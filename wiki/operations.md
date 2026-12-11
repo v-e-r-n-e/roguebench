@@ -44,10 +44,9 @@ The server runs from the installed package, so static files are only served if
   and the run couldn't be resumed.
 - Earlier deploys had resumed fine, because steps then took 2–3 seconds.
 
-`fd54d91` makes every model call abandonable: the request runs on a helper thread, and a stop
-returns at once. That fix was committed but not yet deployed on 2026-12-11.
-
-**Until it's live,** deploy only when no thinking-on run is playing, or stop runs first.
+`fd54d91` runs model requests on a helper thread so a stop can return immediately.
+It went live with `6a2f349` on 2026-12-11. There were no live runs during the deployment.
+All nine saved runs were still listed afterwards.
 
 ## The key proxy
 
