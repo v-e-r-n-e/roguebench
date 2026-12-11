@@ -165,6 +165,33 @@ Omit "wiki" (or unused subkeys) if no wiki update is needed.
 """
 
 
+def _summarize_screen_diff(before: ScreenSnapshot, after: ScreenSnapshot) -> str:
+    """Compact, 100% generic terminal diff between two snapshots for turn history."""
+    if before.screen_hash == after.screen_hash:
+        return f"screen unchanged; cursor stayed ({after.cursor_x},{after.cursor_y})"
+
+    parts: list[str] = []
+    if (before.cursor_x, before.cursor_y) != (after.cursor_x, after.cursor_y):
+        parts.append(f"cursor ({before.cursor_x},{before.cursor_y})->({after.cursor_x},{after.cursor_y})")
+    else:
+        parts.append(f"cursor stayed ({after.cursor_x},{after.cursor_y})")
+
+    changed_texts: list[str] = []
+    max_rows = max(len(before.lines), len(after.lines))
+    for y in range(max_rows):
+        b_ln = before.lines[y].strip() if y < len(before.lines) else ""
+        a_ln = after.lines[y].strip() if y < len(after.lines) else ""
+        if a_ln != b_ln and a_ln:
+            # Prefer readable message/prompt lines (contain at least one letter)
+            if any(ch.isalpha() for ch in a_ln):
+                changed_texts.append(a_ln[:110])
+                if len(changed_texts) >= 2:
+                    break
+    if changed_texts:
+        parts.append("screen: " + " | ".join(changed_texts))
+    return "; ".join(parts)
+
+
 def _format_turns_for_compaction(messages: list[dict]) -> str:
     lines: list[str] = []
     for msg in messages:
@@ -482,9 +509,6 @@ class RunManager:
             character_name=raw_cfg.get("character_name") or "RogueBot",
             step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
             history_window=int(raw_cfg.get("history_window") or 16),
-            compact_every_turns=int(raw_cfg.get("compact_every_turns") or 24),
-            compact_keep_recent=int(raw_cfg.get("compact_keep_recent") or 8),
-            compact_token_threshold=int(raw_cfg.get("compact_token_threshold") or 32000),
             suite_id=row.get("suite_id"),
             extra=raw_cfg.get("extra") or {},
         )
@@ -785,12 +809,19 @@ class RunManager:
                     same_hash_streak = 0
                 last_hash = snap.screen_hash
 
-                # Auto-compact older rolling history into compacted_summary + durable wiki updates
+                # Auto-compact older rolling history once prompt tokens hit threshold (default 500k)
+                # or if an explicit turn-count trigger (compact_every_turns > 0) was configured.
                 keep_msgs = max(2, cfg.compact_keep_recent * 2)
-                compact_trigger_msgs = max(keep_msgs + 4, cfg.compact_every_turns * 2)
-                if len(history) >= compact_trigger_msgs or (
-                    last_prompt_tokens >= cfg.compact_token_threshold and len(history) > keep_msgs
-                ):
+                turn_trigger = (
+                    cfg.compact_every_turns > 0
+                    and len(history) >= max(keep_msgs + 4, cfg.compact_every_turns * 2)
+                )
+                token_trigger = (
+                    cfg.compact_token_threshold > 0
+                    and last_prompt_tokens >= cfg.compact_token_threshold
+                    and len(history) > keep_msgs
+                )
+                if turn_trigger or token_trigger:
                     history, compacted_summary, cinfo = compact_history(
                         llm=llm,
                         wiki=wiki,
@@ -939,13 +970,14 @@ class RunManager:
                     post_snap = term.snapshot()
                     post_stats = adapter.parse_screen(post_snap, prev_stats)
                     prev_stats = post_stats
+                    diff_summary = _summarize_screen_diff(snap, post_snap)
                     if post_snap.screen_hash == snap.screen_hash:
                         if keys_to_send not in no_effect_keys:
                             no_effect_keys.append(keys_to_send)
                         last_action_summary = f"Sent keys {keys_to_send!r}; the screen did not change"
                     else:
                         no_effect_keys = []
-                        last_action_summary = f"Sent keys {keys_to_send!r}"
+                        last_action_summary = f"Sent keys {keys_to_send!r} -> {diff_summary}"
 
                 wiki_activity = None
                 if wres["written"] or wres["appended"] or wres["deleted"] or opened_pages:

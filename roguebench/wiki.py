@@ -8,6 +8,7 @@ from typing import Any
 
 
 SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._\- ]+")
+MAX_PINNED_INDEX_CHARS = 4096
 
 
 def normalize_page_name(name: str) -> str | None:
@@ -204,16 +205,22 @@ class AgentWiki:
             catalog_lines.append(f"- [[{p['page']}]] ({p['lines']} lines, {p['bytes']} B){desc}")
         parts.append("YOUR WIKI CATALOG:\n" + "\n".join(catalog_lines))
 
-        # Auto-pin index.md (if agent created one) so its root map is always visible
+        # Auto-pin index.md (if agent created one), soft-capped so a huge index never bloats every turn;
+        # the page itself stays unbounded on disk and is shown in full if explicitly opened via wiki.read("index").
         idx = self.read_page("index")
-        if idx:
-            parts.append(f"WIKI PAGE [[index]]:\n{idx[1]}")
+        opened_index = bool(opened_pages and "index" in opened_pages)
+        if idx and not opened_index:
+            body = idx[1]
+            if len(body) > MAX_PINNED_INDEX_CHARS:
+                body = (
+                    body[:MAX_PINNED_INDEX_CHARS].rstrip()
+                    + f"\n\n[... truncated in auto-pin ({len(idx[1])} chars total) — split details into subpages or use wiki.read(\"index\") for full page]"
+                )
+            parts.append(f"WIKI PAGE [[index]]:\n{body}")
 
-        # Include any pages explicitly requested via wiki.read (skip duplicate index)
+        # Include any pages explicitly requested via wiki.read (full content, unbounded)
         if opened_pages:
             for pname, body in opened_pages.items():
-                if pname == "index" and idx:
-                    continue
                 parts.append(f"WIKI PAGE [[{pname}]]:\n{body}")
 
         if missing_pages:
