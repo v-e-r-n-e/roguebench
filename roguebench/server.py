@@ -35,7 +35,7 @@ manager = RunManager(storage, on_run_finished=lambda _rid, _st: backups.mark_dir
 
 # Auth & rate-limiting state
 COOKIE_NAME = "rb_admin"
-SESSION_TTL_S = 14 * 24 * 3600
+SESSION_TTL_S = 90 * 24 * 3600
 _EPHEMERAL_SECRET = secrets.token_hex(32)
 _FAILED_LOGINS: dict[str, list[float]] = defaultdict(list)
 _VENICE_CACHE: dict[str, Any] = {"ts": 0.0, "models": []}
@@ -259,7 +259,8 @@ async def ws_live(websocket: WebSocket) -> None:
 
 
 @app.get("/api/admin/me")
-def admin_me(request: Request) -> dict:
+def admin_me(request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     return {
         "authenticated": _is_admin_request(request),
         "admin_configured": bool(_admin_password()),
@@ -269,6 +270,7 @@ def admin_me(request: Request) -> dict:
 
 @app.post("/api/admin/login")
 def admin_login(req: LoginRequest, request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     pw = _admin_password()
     if not pw:
         raise HTTPException(status_code=503, detail="Admin password is not configured on this server.")
