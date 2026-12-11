@@ -244,8 +244,9 @@ async def ws_live(websocket: WebSocket) -> None:
         await websocket.send_json({"type": "hello", "active": manager.active_runs()})
         while True:
             try:
-                event = await asyncio.wait_for(queue.get(), timeout=20.0)
-                await websocket.send_json(event)
+                # Already-encoded JSON text, shared by every viewer (see RunManager.broadcast).
+                text = await asyncio.wait_for(queue.get(), timeout=20.0)
+                await websocket.send_text(text)
             except asyncio.TimeoutError:
                 await websocket.send_json({"type": "ping"})
     except (WebSocketDisconnect, Exception):

@@ -106,15 +106,19 @@ class RunManager:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
+        # Encode once, here on the runner thread, and hand every viewer the same text.
+        # Encoding per viewer on the event loop made CPU grow with the audience.
+        # Same encoding as Starlette's send_json, so clients see identical bytes.
+        text = json.dumps(event, separators=(",", ":"), ensure_ascii=False)
 
         def _dispatch() -> None:
             for q in list(self._subscribers):
                 try:
-                    q.put_nowait(event)
+                    q.put_nowait(text)
                 except asyncio.QueueFull:
                     try:
                         q.get_nowait()
-                        q.put_nowait(event)
+                        q.put_nowait(text)
                     except Exception:
                         pass
 

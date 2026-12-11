@@ -144,3 +144,27 @@ def test_every_game_gets_the_same_instructions():
         prompts.add(text.replace(str(adapter.cols), "C").replace(str(adapter.rows), "R"))
     assert len(prompts) == 1
 
+
+
+def test_broadcast_encodes_each_event_once_for_all_viewers(tmp_path):
+    import asyncio
+    import json
+
+    from roguebench.runner import RunManager
+    from roguebench.storage import Storage
+
+    event = {"type": "step", "run_id": "r1", "screen": {"rows_rich": [[{"t": "│@·#"}]]}}
+
+    async def scenario():
+        manager = RunManager(Storage(tmp_path))
+        manager.bind_loop(asyncio.get_running_loop())
+        a, b = manager.subscribe(), manager.subscribe()
+        manager.broadcast(event)
+        got_a = await asyncio.wait_for(a.get(), 1)
+        got_b = await asyncio.wait_for(b.get(), 1)
+        return got_a, got_b
+
+    got_a, got_b = asyncio.run(scenario())
+    assert isinstance(got_a, str) and got_a is got_b
+    assert json.loads(got_a) == event
+    assert "│@·#" in got_a  # sent as UTF-8, not \u escapes, same as send_json
