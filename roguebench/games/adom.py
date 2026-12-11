@@ -28,6 +28,8 @@ EXP_RE = re.compile(r"Exp:\s*(\d+)/(\d+)")
 TURN_RE = re.compile(r"(?:M:|T:)\s*(\d+)")
 LOC_RE = re.compile(r"Exp:\s*\d+/\d+\s+([A-Za-z0-9:_-]+)\s+(?:Sp:|M:|T:)")
 DEPTH_LOC_RE = re.compile(r"([A-Z]{1,4}):(\d+)")
+# The promotion names one key, e.g. [b] Exit. Inventory offers [Zz ] Exit.
+EXIT_KEY_RE = re.compile(r"\[([a-z])\1? *\]\s*Exit\b", re.IGNORECASE)
 
 
 class AdomAdapter(GameAdapter):
@@ -84,7 +86,7 @@ class AdomAdapter(GameAdapter):
             snap = term.snapshot()
             txt = snap.text
             lower = txt.lower()
-            m_exit = re.search(r"\[([A-Za-z])\]\s*Exit", txt)
+            m_exit = EXIT_KEY_RE.search(txt)
             if "really want to save" in lower or "[y/n]" in lower or "(y/n)" in lower:
                 term.send_keys("y", settle=0.15)
             elif m_exit:
@@ -119,7 +121,7 @@ class AdomAdapter(GameAdapter):
             if "DV/PV:" in txt and "H:" in txt:
                 break
             lower = txt.lower()
-            m_exit = re.search(r"\[([A-Za-z])\]\s*Exit", txt)
+            m_exit = EXIT_KEY_RE.search(txt)
             if "play the game" in lower and "credits" in lower:
                 term.send_keys("P", settle=0.15)
             elif m_exit:

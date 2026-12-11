@@ -93,6 +93,35 @@ def test_adom_hud_parser():
     assert st.game_turns == 87 and st.phase == "playing"
 
 
+def test_adom_suspend_exits_nested_inventory_before_saving(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from roguebench.games.adom import EXIT_KEY_RE
+
+    assert EXIT_KEY_RE.search("[q] Exit").group(1) == "q"
+    assert not EXIT_KEY_RE.search("[a-i] Select item")
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    term = Mock()
+    keys = []
+    term.is_alive.side_effect = lambda: len(keys) < 4
+    term.snapshot.side_effect = [
+        _snap(["[+-] Page down/up -- [a-i] Select item -- [<>] Change menu -- [Zz ] Exit"]),
+        _snap(["[<>] Change menu - [Zz ] Exit"]),
+        _snap(["DV/PV:4/12    H:35(45)"]),
+        _snap(["Do you really want to save? [y/n]"]),
+    ]
+
+    def send(key, settle):
+        keys.append(key)
+        if key == "y":
+            saves = tmp_path / "home" / ".adom.data" / "savedg"
+            saves.mkdir(parents=True)
+            (saves / "Borin.svg").touch()
+
+    term.send_keys.side_effect = send
+    assert get_adapter("adom").save_and_quit(term, tmp_path)
+    assert keys == ["Z", "Z", "S", "y"]
+
+
 def test_nethack_hud_parser():
     nh = get_adapter("nethack")
     lines = [""] * 22 + [
