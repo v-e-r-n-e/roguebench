@@ -16,6 +16,9 @@ SYSROOT_DIR = RUNTIME_DIR / "sysroot"
 GAMES_DIR = RUNTIME_DIR / "games"
 
 DEFAULT_FLARE_URL = os.environ.get("ROGUEBENCH_LLM_URL", "").strip()
+DEFAULT_LLMHUB_LITELLM_URL = os.environ.get(
+    "LLMHUB_LITELLM_BASE_URL", "https://llm-hub.stonecat-avior.ts.net/v1"
+).strip()
 
 
 @dataclass
@@ -40,10 +43,8 @@ class ModelSpec:
         return self.api_key_default
 
     def to_public_dict(self) -> dict:
-        if self.provider == "flare":
-            available = bool(self.base_url)
-        elif self.api_key_env:
-            available = bool(os.environ.get(self.api_key_env, "").strip())
+        if self.api_key_env:
+            available = bool(self.base_url) and bool(os.environ.get(self.api_key_env, "").strip())
         else:
             available = bool(self.base_url)
         return {
@@ -58,6 +59,30 @@ class ModelSpec:
 
 
 MODEL_PRESETS: dict[str, ModelSpec] = {
+    "llm-hub": ModelSpec(
+        id="llm-hub",
+        label="llm-hub LiteLLM (DeepSeek-V4.1-Flash, Fast)",
+        provider="flare",
+        base_url=DEFAULT_LLMHUB_LITELLM_URL,
+        model="DeepSeek-V4.1-Flash",
+        api_key_env="LLMHUB_LITELLM_API_KEY",
+        supports_vision=True,
+        default_thinking=False,
+        temperature=0.5,
+        max_tokens=768,
+    ),
+    "llm-hub-think": ModelSpec(
+        id="llm-hub-think",
+        label="llm-hub LiteLLM (DeepSeek-V4.1-Flash, Thinking)",
+        provider="flare",
+        base_url=DEFAULT_LLMHUB_LITELLM_URL,
+        model="DeepSeek-V4.1-Flash",
+        api_key_env="LLMHUB_LITELLM_API_KEY",
+        supports_vision=True,
+        default_thinking=True,
+        temperature=0.6,
+        max_tokens=2048,
+    ),
     "venice": ModelSpec(
         id="venice",
         label="Venice AI (130+ Models)",
