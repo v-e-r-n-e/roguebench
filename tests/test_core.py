@@ -251,6 +251,34 @@ def test_key_proxy_routing(monkeypatch):
     assert r2_configured()
 
 
+def test_flare_presets_reach_the_model_with_or_without_a_local_server():
+    # The presets are built at import, so each setup runs in a fresh interpreter.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "from roguebench.config import MODEL_PRESETS as M\n"
+        "for k in ('ds41-flash', 'ds41-flash-think'):\n"
+        "    s = M[k]\n"
+        "    print(s.base_url, s.api_key_env or '-', s.resolve_api_key(), s.to_public_dict()['available'])"
+    )
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("ROGUEBENCH_LLM_URL", "LLMHUB_LITELLM_BASE_URL", "LLMHUB_LITELLM_API_KEY")}
+
+    def presets(**env):
+        out = subprocess.run([sys.executable, "-c", code], env={**base, **env}, check=True,
+                             cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True)
+        return [line.split() for line in out.stdout.splitlines()]
+
+    hub = "https://llm-hub.stonecat-avior.ts.net/v1"
+    assert presets(LLMHUB_LITELLM_API_KEY="hub-key") == [[hub, "LLMHUB_LITELLM_API_KEY", "hub-key", "True"]] * 2
+    assert presets() == [[hub, "LLMHUB_LITELLM_API_KEY", "not-needed", "False"]] * 2
+    local = "http://127.0.0.1:8000/v1"
+    assert presets(ROGUEBENCH_LLM_URL=local, LLMHUB_LITELLM_API_KEY="hub-key") == [[local, "-", "not-needed", "True"]] * 2
+
+
 def test_agent_wiki_unbounded_and_safe(tmp_path):
     from roguebench.llm import parse_agent_decision_full
     from roguebench.wiki import AgentWiki, normalize_page_name
@@ -469,3 +497,38 @@ def test_render_screen_png_vga():
     assert img.size == (80 * 9 + 16, 25 * 16 + 16)
     # Cursor underline pixel at (72, 7) must be bright yellow
     assert img.getpixel((8 + 72 * 9 + 4, 8 + 7 * 16 + 15)) == (255, 255, 85)
+
+
+def test_screen_diff_and_index_pin_cap_and_500k_defaults(tmp_path):
+    from roguebench.config import RunConfig
+    from roguebench.runner import _summarize_screen_diff
+    from roguebench.wiki import MAX_PINNED_INDEX_CHARS, AgentWiki
+
+    cfg = RunConfig(game="adom")
+    assert cfg.compact_every_turns == 0
+    assert cfg.compact_token_threshold == 500_000
+    assert cfg.compact_keep_recent == 32
+
+    s1 = ScreenSnapshot(
+        cols=80, rows=25, cursor_x=74, cursor_y=4,
+        lines=["", ""] + [""] * 23, rich_rows=[], screen_hash="h1",
+    )
+    s2 = ScreenSnapshot(
+        cols=80, rows=25, cursor_x=74, cursor_y=4,
+        lines=["You don't see anything specific to handle."] + [""] * 24, rich_rows=[], screen_hash="h2",
+    )
+    diff = _summarize_screen_diff(s1, s2)
+    assert "cursor stayed (74,4)" in diff
+    assert "You don't see anything specific to handle." in diff
+
+    # Unbounded index.md on disk, soft-capped in auto-pin, full on explicit read
+    wiki = AgentWiki(tmp_path)
+    big_index = "# Big Index\n" + ("bullet item\n" * 600)
+    assert len(big_index) > MAX_PINNED_INDEX_CHARS
+    wiki.write_page("index", big_index)
+    pinned = wiki.build_prompt_context()
+    assert "truncated in auto-pin" in pinned
+    assert len(pinned) < len(big_index)
+    full_opened = wiki.build_prompt_context(opened_pages={"index": big_index})
+    assert "truncated in auto-pin" not in full_opened
+    assert big_index in full_opened

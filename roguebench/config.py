@@ -19,6 +19,11 @@ DEFAULT_FLARE_URL = os.environ.get("ROGUEBENCH_LLM_URL", "").strip()
 DEFAULT_LLMHUB_LITELLM_URL = os.environ.get(
     "LLMHUB_LITELLM_BASE_URL", "https://llm-hub.stonecat-avior.ts.net/v1"
 ).strip()
+# The Flare presets talk straight to Flare's model server when ROGUEBENCH_LLM_URL points at it
+# (local runs, no key). Elsewhere, such as on Railway, they go through the llm-hub LiteLLM
+# gateway, which serves the same model and needs its key.
+FLARE_BASE_URL = DEFAULT_FLARE_URL or DEFAULT_LLMHUB_LITELLM_URL
+FLARE_API_KEY_ENV = "" if DEFAULT_FLARE_URL else "LLMHUB_LITELLM_API_KEY"
 
 # The key proxy (keyproxy/, a Cloudflare Worker) holds these providers' keys so this server
 # doesn't. With ROGUEBENCH_KEY_PROXY_URL and ROGUEBENCH_KEY_PROXY_TOKEN set, calls to these
@@ -136,8 +141,9 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         id="ds41-flash",
         label="DeepSeek-V4.1-Flash (Flare, Fast)",
         provider="flare",
-        base_url=DEFAULT_FLARE_URL,
+        base_url=FLARE_BASE_URL,
         model="DeepSeek-V4.1-Flash",
+        api_key_env=FLARE_API_KEY_ENV,
         supports_vision=True,
         default_thinking=False,
         temperature=0.5,
@@ -147,8 +153,9 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         id="ds41-flash-think",
         label="DeepSeek-V4.1-Flash (Flare, Thinking)",
         provider="flare",
-        base_url=DEFAULT_FLARE_URL,
+        base_url=FLARE_BASE_URL,
         model="DeepSeek-V4.1-Flash",
+        api_key_env=FLARE_API_KEY_ENV,
         supports_vision=True,
         default_thinking=True,
         temperature=0.6,
@@ -247,9 +254,9 @@ class RunConfig:
     character_name: str = "RogueBot"
     step_delay_ms: int = 60
     history_window: int = 16
-    compact_every_turns: int = 24
-    compact_keep_recent: int = 8
-    compact_token_threshold: int = 32000
+    compact_every_turns: int = 0  # 0 = disabled (strictly token-threshold driven)
+    compact_keep_recent: int = 32
+    compact_token_threshold: int = 500_000
     suite_id: str | None = None
     extra: dict = field(default_factory=dict)
 
