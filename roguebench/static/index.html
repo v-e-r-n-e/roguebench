@@ -438,6 +438,138 @@
   }
   #stageNotes { white-space: pre-wrap; }
 
+  /* Agent wiki panel + full-screen DOS wiki explorer */
+  .wiki-activity {
+    margin-top: 8px;
+    color: var(--gray);
+    overflow-wrap: break-word;
+  }
+  .wiki-tools {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1ch;
+    margin-bottom: 8px;
+  }
+  .wiki-pages {
+    max-height: 144px;
+    overflow-y: auto;
+    margin: 0 -1ch 8px;
+    border-bottom: 1px solid var(--dim);
+    padding-bottom: 4px;
+  }
+  .wiki-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1ch;
+    width: 100%;
+    padding: 3px 1ch;
+    border: 0;
+    background: none;
+    color: var(--gray);
+    text-align: left;
+    cursor: pointer;
+  }
+  .wiki-row .wname {
+    color: var(--white);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .wiki-row .wmeta { color: var(--dim); flex-shrink: 0; }
+  .wiki-row:hover { background: var(--dim); color: var(--white); }
+  .wiki-row:hover .wmeta { color: var(--white); }
+  .wiki-row[aria-current="true"] { background: var(--cyan); color: var(--black); }
+  .wiki-row[aria-current="true"] .wname,
+  .wiki-row[aria-current="true"] .wmeta { color: var(--black); }
+
+  .wiki-body {
+    max-height: 224px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    line-height: 20px;
+  }
+  .wiki-h { color: var(--white); }
+  .wiki-link {
+    display: inline;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--hi-cyan);
+    cursor: pointer;
+  }
+  .wiki-link:hover { text-decoration: underline; }
+  .wiki-link.missing { color: var(--dim); cursor: default; }
+  .wiki-link.missing:hover { text-decoration: none; }
+
+  .wiki-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(0, 0, 0, 0.88);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 2ch;
+  }
+  .wiki-modal-backdrop.open { display: flex; }
+  .wiki-modal {
+    width: min(1240px, 100%);
+    height: min(82vh, 820px);
+    background: var(--black);
+    display: flex;
+    flex-direction: column;
+  }
+  .wiki-modal-layout {
+    display: grid;
+    grid-template-columns: 30ch minmax(0, 1fr);
+    gap: 16px 2ch;
+    flex: 1;
+    min-height: 0;
+  }
+  @media (max-width: 820px) {
+    .wiki-modal-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: 160px minmax(0, 1fr); }
+  }
+  .wiki-modal-nav {
+    overflow-y: auto;
+    border-right: 1px solid var(--dim);
+    padding-right: 1ch;
+    margin-left: -1ch;
+  }
+  .wiki-modal-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .wiki-modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 2ch;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid var(--dim);
+    flex-wrap: wrap;
+  }
+  .wiki-modal-body {
+    flex: 1;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    line-height: 20px;
+    padding-right: 1ch;
+  }
+  .wiki-close-btn {
+    border: 0;
+    background: none;
+    color: var(--hi-cyan);
+    cursor: pointer;
+    padding: 0;
+  }
+  .wiki-close-btn:hover { text-decoration: underline; }
+
   .turn-log {
     max-height: 448px;
     overflow-y: auto;
@@ -621,7 +753,10 @@
               <span id="stageMode"></span>
               <span id="stageRunId"></span>
             </div>
-            <a class="btn btn-text" id="btnCast" target="_blank" rel="noopener">Download .cast</a>
+            <div class="view-tools">
+              <button class="btn btn-text" type="button" id="btnOpenWiki">Wiki</button>
+              <a class="btn btn-text" id="btnCast" target="_blank" rel="noopener">Download .cast</a>
+            </div>
           </div>
 
           <div class="win double">
@@ -659,15 +794,23 @@
               <span id="stageSource"></span>
             </div>
             <p class="prose" id="stageThought">Waiting for the first turn.</p>
+            <div class="wiki-activity" id="stageWikiActivity" style="display:none;"></div>
             <details class="thinking" id="reasonWrap" style="display:none;">
               <summary>thinking trace</summary>
               <div class="trace prose" id="stageReasoning"></div>
             </details>
           </section>
 
-          <section class="win" id="notesWrap" style="display:none;">
-            <h2 class="win-label">Agent notes</h2>
-            <div class="prose" id="stageNotes"></div>
+          <section class="win" id="notesWrap">
+            <h2 class="win-label">Agent wiki</h2>
+            <span class="win-label right" id="wikiCount">empty</span>
+            <div class="wiki-tools" id="wikiSideTools" style="display:none;">
+              <button class="btn btn-text" type="button" id="btnExpandWiki">Open full wiki [W]</button>
+              <button class="btn btn-text" type="button" id="btnRefreshWiki">Refresh</button>
+            </div>
+            <div class="wiki-pages" id="wikiSideList" style="display:none;"></div>
+            <div class="wiki-body prose" id="wikiSideBody"></div>
+            <div class="prose" id="stageNotes" style="display:none;"></div>
           </section>
 
           <section class="win">
@@ -752,6 +895,24 @@
     </section>
   </main>
 
+  <div class="wiki-modal-backdrop" id="wikiModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="wikiModalTitle">
+    <div class="win double wiki-modal">
+      <h2 class="win-label" id="wikiModalTitle">Agent wiki</h2>
+      <span class="win-label right"><button class="wiki-close-btn" type="button" id="btnCloseWiki">Esc Close</button></span>
+      <span class="win-label bottom" id="wikiModalFooter"></span>
+      <div class="wiki-modal-layout">
+        <nav class="wiki-modal-nav" id="wikiModalNav" aria-label="Wiki pages"></nav>
+        <div class="wiki-modal-pane">
+          <div class="wiki-modal-head">
+            <span class="fg-white" id="wikiModalPageTitle"></span>
+            <span class="fg-dim" id="wikiModalPageMeta"></span>
+          </div>
+          <div class="wiki-modal-body" id="wikiModalBody"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <footer class="keybar" id="keyBar" aria-label="Keyboard shortcuts"></footer>
 
 <script>
@@ -798,6 +959,12 @@ const state = {
   playTimer: null,
   arenaLayout: "focus",
   view: "arena",
+  wikiPages: [],
+  wikiCompactions: [],
+  wikiSummary: "",
+  wikiSelected: null,
+  wikiOpen: false,
+  lastNotesHash: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -963,7 +1130,7 @@ function statusDot(st) {
 /* ── Views and the key bar ─────────────────────────────────────────── */
 
 const KEY_HINTS = {
-  arena: [["←→", "Step"], ["Home", "First"], ["End", "Latest"], ["Space", "Play"], ["1-9", "Switch run"], ["L", "Leaderboard"], ["R", "Runs"]],
+  arena: [["←→", "Step"], ["Home", "First"], ["End", "Latest"], ["Space", "Play"], ["W", "Wiki"], ["1-9", "Switch run"], ["L", "Leaderboard"], ["R", "Runs"]],
   leaderboard: [["Tab", "Move"], ["Enter", "Watch best run"], ["A", "Arena"], ["R", "Runs"]],
   history: [["Tab", "Move"], ["Enter", "Replay run"], ["A", "Arena"], ["L", "Leaderboard"]],
 };
@@ -1138,7 +1305,15 @@ function renderSessionStripAndWall() {
 async function selectRun(runId, updateHash = true) {
   stopPlayback();
   state.selectedRunId = runId;
-  const data = await fetchJson(`/api/runs/${encodeURIComponent(runId)}/trace`);
+  state.wikiPages = [];
+  state.wikiCompactions = [];
+  state.wikiSummary = "";
+  state.wikiSelected = null;
+  state.lastNotesHash = "";
+  const [data] = await Promise.all([
+    fetchJson(`/api/runs/${encodeURIComponent(runId)}/trace`),
+    loadWiki(runId),
+  ]);
   state.selectedRun = data.run;
   state.trace = data.trace || [];
   state.tailing = LIVE_STATUSES.includes(state.selectedRun.status);
@@ -1151,6 +1326,205 @@ async function selectRun(runId, updateHash = true) {
   }
   renderSessionStripAndWall();
   renderStage();
+  renderWiki();
+}
+
+function formatBytes(n) {
+  const b = Number(n || 0);
+  if (b < 1024) return `${b} B`;
+  return `${(b / 1024).toFixed(1)} KB`;
+}
+
+function sortedWikiPages() {
+  return [...state.wikiPages].sort((a, b) => {
+    if (a.page === "index") return -1;
+    if (b.page === "index") return 1;
+    return a.page.localeCompare(b.page);
+  });
+}
+
+function renderWikiMarkdown(raw) {
+  const existing = new Set(state.wikiPages.map(p => p.page));
+  const lines = String(raw || "").split("\n");
+  return lines.map(line => {
+    const escaped = escHtml(line).replace(/\[\[([^\]]+)\]\]/g, (_m, target) => {
+      const clean = target.trim().replace(/\.md$/i, "");
+      const found = existing.has(clean);
+      const cls = found ? "wiki-link" : "wiki-link missing";
+      return `<button type="button" class="${cls}" data-wiki-page="${escHtml(clean)}"${found ? "" : ' title="Page not created yet"'}>[[${escHtml(clean)}]]</button>`;
+    });
+    if (/^\s*#{1,4}\s+/.test(line)) {
+      return `<span class="wiki-h">${escaped}</span>`;
+    }
+    return escaped;
+  }).join("\n");
+}
+
+function renderSummaryHtml() {
+  const parts = [];
+  if (state.wikiSummary) {
+    parts.push(`<span class="wiki-h"># Rolling episode summary</span>\n${renderWikiMarkdown(state.wikiSummary)}`);
+  } else {
+    parts.push(`<span class="fg-dim">No compacted episode summary yet. Auto-compaction runs once rolling turn history reaches the compaction threshold.</span>`);
+  }
+  if (state.wikiCompactions.length) {
+    parts.push(`\n\n<span class="wiki-h"># Compaction log (${state.wikiCompactions.length})</span>`);
+    for (let i = state.wikiCompactions.length - 1; i >= 0; i--) {
+      const c = state.wikiCompactions[i];
+      const touched = [...(c.wiki_written || []), ...(c.wiki_appended || [])];
+      const tStr = touched.length ? ` · wiki: ${touched.map(p => `[[${p}]]`).join(", ")}` : "";
+      const fb = c.fallback ? " [fallback]" : "";
+      parts.push(renderWikiMarkdown(`- Step ${c.step}: compacted ${c.turns_compacted} turns (${c.summary_chars || 0} chars${fb})${tStr}`));
+    }
+  }
+  return parts.join("\n");
+}
+
+async function loadWiki(runId) {
+  if (!runId) return;
+  try {
+    const data = await fetchJson(`/api/runs/${encodeURIComponent(runId)}/wiki`);
+    if (state.selectedRunId !== runId) return;
+    state.wikiPages = data.pages || [];
+    state.wikiCompactions = data.compactions || [];
+    state.wikiSummary = data.compacted_summary || "";
+    const pageNames = new Set(state.wikiPages.map(p => p.page));
+    const hasSummary = Boolean(state.wikiSummary || state.wikiCompactions.length);
+    if (state.wikiSelected === "__summary__" && hasSummary) {
+      // keep summary selected
+    } else if (!state.wikiSelected || !pageNames.has(state.wikiSelected)) {
+      if (pageNames.has("index")) state.wikiSelected = "index";
+      else if (state.wikiPages.length) state.wikiSelected = sortedWikiPages()[0].page;
+      else if (hasSummary) state.wikiSelected = "__summary__";
+      else state.wikiSelected = null;
+    }
+    renderWiki();
+  } catch {}
+}
+
+function selectWikiPage(pageName, openModal = false) {
+  if (pageName === "__summary__") {
+    state.wikiSelected = "__summary__";
+  } else {
+    const found = state.wikiPages.find(p => p.page === pageName);
+    if (!found) return;
+    state.wikiSelected = found.page;
+  }
+  if (openModal) openWikiModal();
+  renderWiki();
+}
+
+function openWikiModal() {
+  state.wikiOpen = true;
+  $("wikiModalBackdrop").classList.add("open");
+  renderWiki();
+  $("btnCloseWiki").focus();
+}
+
+function closeWikiModal() {
+  state.wikiOpen = false;
+  $("wikiModalBackdrop").classList.remove("open");
+}
+
+function renderWiki() {
+  const pages = sortedWikiPages();
+  const hasSummary = Boolean(state.wikiSummary || state.wikiCompactions.length);
+  const frame = state.trace[state.viewIdx] || null;
+  const legacyNotes = (frame && frame.notes) || "";
+
+  const countParts = [];
+  if (pages.length) countParts.push(`${pages.length} ${pages.length === 1 ? "page" : "pages"}`);
+  if (state.wikiCompactions.length) countParts.push(`${state.wikiCompactions.length} compact`);
+  $("wikiCount").textContent = countParts.length ? countParts.join(" · ") : (legacyNotes ? "notes" : "empty");
+
+  const btnHead = $("btnOpenWiki");
+  if (btnHead) {
+    btnHead.textContent = pages.length ? `Wiki (${pages.length})` : "Wiki";
+  }
+
+  const sideTools = $("wikiSideTools");
+  const sideList = $("wikiSideList");
+  const sideBody = $("wikiSideBody");
+  const notesEl = $("stageNotes");
+
+  if (!pages.length && !hasSummary) {
+    sideTools.style.display = "none";
+    sideList.style.display = "none";
+    if (legacyNotes) {
+      sideBody.style.display = "none";
+      notesEl.style.display = "block";
+      notesEl.textContent = legacyNotes;
+    } else {
+      notesEl.style.display = "none";
+      sideBody.style.display = "block";
+      sideBody.innerHTML = `<span class="fg-dim">The agent hasn't written any wiki pages yet. Pages it creates appear here live.</span>`;
+    }
+  } else {
+    notesEl.style.display = "none";
+    sideTools.style.display = "flex";
+    sideList.style.display = "block";
+    sideBody.style.display = "block";
+
+    const navHtml = [];
+    for (const p of pages) {
+      const active = state.wikiSelected === p.page ? ' aria-current="true"' : "";
+      navHtml.push(
+        `<button type="button" class="wiki-row" data-wiki-page="${escHtml(p.page)}"${active} title="${escHtml(p.preview || p.page)}">` +
+        `<span class="wname">${escHtml(p.page)}</span>` +
+        `<span class="wmeta">${escHtml(formatBytes(p.bytes))}</span>` +
+        `</button>`
+      );
+    }
+    if (hasSummary) {
+      const active = state.wikiSelected === "__summary__" ? ' aria-current="true"' : "";
+      navHtml.push(
+        `<button type="button" class="wiki-row" data-wiki-page="__summary__"${active}>` +
+        `<span class="wname fg-yellow">* Episode summary</span>` +
+        `<span class="wmeta">${escHtml(state.wikiCompactions.length)}x</span>` +
+        `</button>`
+      );
+    }
+    const navStr = navHtml.join("");
+    sideList.innerHTML = navStr;
+
+    let bodyHtml = "";
+    let modalTitle = "";
+    let modalMeta = "";
+    if (state.wikiSelected === "__summary__") {
+      modalTitle = "Episode summary & auto-compaction";
+      modalMeta = `${state.wikiCompactions.length} compaction${state.wikiCompactions.length === 1 ? "" : "s"}`;
+      bodyHtml = renderSummaryHtml();
+    } else {
+      const cur = pages.find(p => p.page === state.wikiSelected) || pages[0];
+      if (cur) {
+        state.wikiSelected = cur.page;
+        modalTitle = `[[${cur.page}]]`;
+        modalMeta = `${cur.lines} lines · ${formatBytes(cur.bytes)}`;
+        bodyHtml = renderWikiMarkdown(cur.content || "");
+      }
+    }
+    sideBody.innerHTML = bodyHtml;
+
+    if (state.wikiOpen) {
+      const run = state.selectedRun;
+      $("wikiModalTitle").textContent = run ? `Agent wiki — ${run.model_name}` : "Agent wiki";
+      $("wikiModalFooter").textContent = `${pages.length} pages · ${formatBytes(pages.reduce((s, p) => s + (p.bytes || 0), 0))} total`;
+      $("wikiModalNav").innerHTML = navStr;
+      $("wikiModalPageTitle").textContent = modalTitle;
+      $("wikiModalPageMeta").textContent = modalMeta;
+      $("wikiModalBody").innerHTML = bodyHtml;
+    }
+  }
+
+  if (state.wikiOpen && !pages.length && !hasSummary) {
+    const run = state.selectedRun;
+    $("wikiModalTitle").textContent = run ? `Agent wiki — ${run.model_name}` : "Agent wiki";
+    $("wikiModalFooter").textContent = "0 pages";
+    $("wikiModalNav").innerHTML = `<div class="fg-dim" style="padding:4px 1ch;">No pages yet</div>`;
+    $("wikiModalPageTitle").textContent = "Empty wiki";
+    $("wikiModalPageMeta").textContent = "";
+    $("wikiModalBody").innerHTML = `<span class="fg-dim">The agent has not created any wiki pages in this run yet.</span>`;
+  }
 }
 
 function renderStage() {
@@ -1219,8 +1593,27 @@ function renderStage() {
       : `${frame.latency_ms || 0} ms`;
     $("stageKeys").textContent = frame.keys || "none";
     $("stageSource").textContent =
-      frame.source === "human" ? "Sent by a person" : (frame.source === "system" ? "Session start" : "Sent by the agent");
+      frame.source === "human" ? "Sent by a person" : (frame.source === "system" ? "System" : "Sent by the agent");
     $("stageThought").textContent = frame.thought || "No commentary on this step.";
+
+    const waEl = $("stageWikiActivity");
+    const wa = frame.wiki_activity;
+    if (wa) {
+      const parts = [];
+      const linkList = (arr) => arr.map(p => `<button type="button" class="wiki-link" data-wiki-page="${escHtml(p)}" data-wiki-open="1">[[${escHtml(p)}]]</button>`).join(", ");
+      if (wa.written && wa.written.length) parts.push(`wrote ${linkList(wa.written)}`);
+      if (wa.appended && wa.appended.length) parts.push(`appended ${linkList(wa.appended)}`);
+      if (wa.read && wa.read.length) parts.push(`read ${linkList(wa.read)}`);
+      if (wa.deleted && wa.deleted.length) parts.push(`deleted ${wa.deleted.map(escHtml).join(", ")}`);
+      if (parts.length) {
+        waEl.style.display = "block";
+        waEl.innerHTML = `<span class="fg-yellow">Wiki:</span> ` + parts.join(" · ");
+      } else {
+        waEl.style.display = "none";
+      }
+    } else {
+      waEl.style.display = "none";
+    }
 
     const rw = $("reasonWrap");
     if (frame.reasoning) {
@@ -1230,12 +1623,8 @@ function renderStage() {
       rw.style.display = "none";
     }
 
-    const nw = $("notesWrap");
-    if (frame.notes) {
-      nw.style.display = "block";
-      $("stageNotes").textContent = frame.notes;
-    } else {
-      nw.style.display = "none";
+    if (!state.wikiPages.length && !state.wikiSummary) {
+      renderWiki();
     }
   }
 
@@ -1319,6 +1708,15 @@ document.addEventListener("keydown", (e) => {
   if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
 
   const k = e.key;
+  if (k === "Escape" && state.wikiOpen) {
+    e.preventDefault();
+    closeWikiModal();
+    return;
+  }
+  if (state.wikiOpen) {
+    if (k === "w" || k === "W") { e.preventDefault(); closeWikiModal(); }
+    return;
+  }
   if (k === "a" || k === "A") { setTab("arena"); return; }
   if (k === "l" || k === "L") { setTab("leaderboard"); return; }
   if (k === "r" || k === "R") { setTab("history"); return; }
@@ -1330,6 +1728,11 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.view !== "arena") return;
+  if ((k === "w" || k === "W") && state.selectedRunId) {
+    e.preventDefault();
+    openWikiModal();
+    return;
+  }
   if (/^[1-9]$/.test(k)) {
     const id = state.quickIds[Number(k) - 1];
     if (id) { setLayout("focus"); selectRun(id); }
@@ -1413,8 +1816,22 @@ function renderHistoryTable() {
 
 // Rows and score cells open their run on click; Enter is handled with the other keys.
 document.addEventListener("click", (e) => {
+  const wikiBtn = e.target.closest("[data-wiki-page]");
+  if (wikiBtn) {
+    e.stopPropagation();
+    selectWikiPage(wikiBtn.dataset.wikiPage, wikiBtn.dataset.wikiOpen === "1");
+    return;
+  }
   const target = e.target.closest("[data-run-id]");
   if (target) openReplay(target.dataset.runId);
+});
+
+$("btnOpenWiki").onclick = () => openWikiModal();
+$("btnExpandWiki").onclick = () => openWikiModal();
+$("btnRefreshWiki").onclick = () => loadWiki(state.selectedRunId);
+$("btnCloseWiki").onclick = () => closeWikiModal();
+$("wikiModalBackdrop").addEventListener("click", (e) => {
+  if (e.target === $("wikiModalBackdrop")) closeWikiModal();
 });
 
 $("refreshLbBtn").onclick = loadLeaderboard;
@@ -1472,6 +1889,11 @@ function connectWs() {
           state.viewIdx = state.trace.length - 1;
         }
         renderStage();
+        const notesSig = msg.notes || "";
+        if (msg.wiki_activity || msg.source === "system" || (notesSig && notesSig !== state.lastNotesHash)) {
+          state.lastNotesHash = notesSig;
+          loadWiki(msg.run_id);
+        }
       }
     } else if (msg.type === "run_status") {
       const entry = state.activeMap.get(msg.run_id);

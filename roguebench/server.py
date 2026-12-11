@@ -254,7 +254,21 @@ def get_run_wiki(run_id: str) -> dict:
                 compactions.append(json.loads(line))
             except Exception:
                 pass
-    return {"run_id": run_id, "pages": wiki.export_all(), "compactions": compactions}
+    compacted_summary = ""
+    ckpt_path = run_dir / "checkpoint.json"
+    if ckpt_path.exists():
+        try:
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if isinstance(ckpt, dict):
+                compacted_summary = str(ckpt.get("compacted_summary") or "")
+        except Exception:
+            pass
+    return {
+        "run_id": run_id,
+        "pages": wiki.export_all(),
+        "compactions": compactions,
+        "compacted_summary": compacted_summary,
+    }
 
 
 @app.get("/api/leaderboard")

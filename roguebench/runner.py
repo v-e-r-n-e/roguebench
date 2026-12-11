@@ -799,6 +799,13 @@ class RunManager:
                             latency_ms=0,
                             tok_per_s=0.0,
                             source="system",
+                            wiki_activity={
+                                "written": list(cinfo.get("wiki_written") or []),
+                                "appended": list(cinfo.get("wiki_appended") or []),
+                                "deleted": list(cinfo.get("wiki_deleted") or []),
+                                "read": [],
+                                "compacted": True,
+                            },
                         )
 
                 # Build user observation for this turn
@@ -861,9 +868,13 @@ class RunManager:
                     if decision.scratchpad_patch:
                         for sec, body in decision.scratchpad_patch.items():
                             if body:
-                                wiki.write_page(sec, body)
+                                saved = wiki.write_page(sec, body)
+                                if saved:
+                                    wres["written"].append(saved)
                     elif decision.notes:
-                        wiki.append_page("notes", decision.notes)
+                        saved = wiki.append_page("notes", decision.notes)
+                        if saved:
+                            wres["appended"].append(saved)
                 opened_pages = wres["opened"]
                 missing_pages = wres["missing"]
                 agent_notes = wiki.render_ui_snapshot()
@@ -909,6 +920,14 @@ class RunManager:
                         no_effect_keys = []
                         last_action_summary = f"Sent keys {keys_to_send!r}"
 
+                wiki_activity = None
+                if wres["written"] or wres["appended"] or wres["deleted"] or opened_pages:
+                    wiki_activity = {
+                        "written": wres["written"],
+                        "appended": wres["appended"],
+                        "deleted": wres["deleted"],
+                        "read": list(opened_pages.keys()),
+                    }
                 norm = adapter.normalized_score(post_stats)
                 self._emit_step(
                     handle=handle,
@@ -922,6 +941,7 @@ class RunManager:
                     latency_ms=decision.latency_ms,
                     tok_per_s=decision.tok_per_s,
                     source="agent",
+                    wiki_activity=wiki_activity,
                 )
 
                 self.storage.update_run(
@@ -1067,6 +1087,7 @@ class RunManager:
         latency_ms: int,
         tok_per_s: float,
         source: str,
+        wiki_activity: dict[str, Any] | None = None,
     ) -> None:
         event = {
             "type": "step",
@@ -1084,6 +1105,8 @@ class RunManager:
             "stats": stats.to_dict(),
             "screen": snap.to_wire_dict(),
         }
+        if wiki_activity:
+            event["wiki_activity"] = wiki_activity
         handle.last_frame = event
         handle.last_stats = stats.to_dict()
         self.storage.append_trace(handle.run_id, event)
