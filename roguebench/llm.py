@@ -410,6 +410,14 @@ class LLMClient:
             "temperature": self.spec.temperature,
             "max_tokens": max_tokens,
         }
+        # OpenAI's own API wants max_completion_tokens, and its reasoning models (gpt-5, o-series)
+        # take only the default temperature. Their reasoning counts against the token limit, so
+        # keep it minimal unless thinking is on.
+        if "api.openai.com" in self.spec.base_url:
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+            if re.match(r"(gpt-5|o\d)", self.spec.model):
+                payload.pop("temperature")
+                payload["reasoning_effort"] = "medium" if thinking else "minimal"
 
         # NVIDIA Flare requires chat_template_kwargs.enable_thinking (and rejects `thinking`)
         if self.spec.provider == "flare":
@@ -493,6 +501,10 @@ class LLMClient:
             payload["output_config"] = {"effort": "medium"}
         else:
             payload["output_config"] = {"effort": "low"}
+            # Sonnet 5.5 turns thinking off only with `between_tools` (it rejects "disabled").
+            # Left thinking, it declines the protocol's "thought" field as reasoning extraction.
+            if self.spec.model.startswith("claude-sonnet-5-5"):
+                payload["thinking"] = {"type": "between_tools"}
 
         resp = self.client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
@@ -509,4 +521,8 @@ class LLMClient:
         usage = data.get("usage") or {}
         p_tok = int(usage.get("input_tokens") or 0)
         c_tok = int(usage.get("output_tokens") or 0)
+        if data.get("stop_reason") == "refusal" and not any(t.strip() for t in texts):
+            # A decline is a 200 with no text. Say so in the trace instead of a silent <SPACE>.
+            category = (data.get("stop_details") or {}).get("category") or "unspecified"
+            thinkings.append(f"(Claude declined this step: {category})")
         return "\n".join(texts), "\n".join(thinkings), p_tok, c_tok

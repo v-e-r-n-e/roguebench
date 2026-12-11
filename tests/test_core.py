@@ -279,6 +279,61 @@ def test_flare_presets_reach_the_model_with_or_without_a_local_server():
     assert presets(ROGUEBENCH_LLM_URL=local, LLMHUB_LITELLM_API_KEY="hub-key") == [[local, "-", "not-needed", "True"]] * 2
 
 
+def test_provider_request_settings_and_claude_declines():
+    import dataclasses
+
+    from roguebench.config import MODEL_PRESETS
+    from roguebench.llm import LLMClient
+
+    class Reply:
+        status_code = 200
+
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+    def payload_for(key, thinking, reply, model=None):
+        spec = MODEL_PRESETS[key]
+        if model:
+            spec = dataclasses.replace(spec, model=model)
+        client = LLMClient(spec)
+        sent = {}
+
+        def post(url, headers, json):
+            sent.update(json)
+            return Reply(reply)
+
+        client.client.post = post
+        decision = client.complete("system", [{"role": "user", "content": "screen"}], enable_thinking=thinking)
+        client.close()
+        return sent, decision
+
+    chat = {"choices": [{"message": {"content": '{"keys": "P"}'}}], "usage": {}}
+    sent, _ = payload_for("openai", False, chat)
+    assert "max_tokens" not in sent and "temperature" not in sent
+    assert sent["max_completion_tokens"] == 1024 and sent["reasoning_effort"] == "minimal"
+    sent, _ = payload_for("openai", False, chat, model="gpt-4.1")
+    assert "max_completion_tokens" in sent and sent["temperature"] == 0.5 and "reasoning_effort" not in sent
+    sent, _ = payload_for("openrouter", False, chat)
+    assert sent["max_tokens"] == 1024 and sent["temperature"] == 0.5
+
+    message = {"content": [{"type": "text", "text": '{"keys": "P"}'}], "stop_reason": "end_turn", "usage": {}}
+    sent, _ = payload_for("anthropic", False, message)
+    assert sent["thinking"] == {"type": "between_tools"} and sent["output_config"] == {"effort": "low"}
+    assert "temperature" not in sent
+    sent, _ = payload_for("anthropic", True, message)
+    assert sent["thinking"] == {"type": "adaptive"}
+    sent, _ = payload_for("anthropic", False, message, model="claude-opus-5-5")
+    assert "thinking" not in sent
+
+    declined = {"content": [], "stop_reason": "refusal", "usage": {},
+                "stop_details": {"type": "refusal", "category": "reasoning_extraction"}}
+    _, decision = payload_for("anthropic", False, declined)
+    assert "Claude declined this step: reasoning_extraction" in decision.reasoning
+
+
 def test_agent_wiki_unbounded_and_safe(tmp_path):
     from roguebench.llm import parse_agent_decision_full
     from roguebench.wiki import AgentWiki, normalize_page_name
