@@ -195,6 +195,14 @@
   .win-label.right { left: auto; right: 2ch; color: var(--gray); }
   .win-label.bottom { top: auto; bottom: 0; color: var(--gray); }
   .win-label:empty { display: none; }
+  /* Leave room for the labels on the right of the same border */
+  #stageTitle { max-width: calc(100% - 22ch); }
+  #stageMeta { max-width: calc(100% - 14ch); }
+  #stageMeta a { margin-left: 1ch; }
+  @media (max-width: 720px) {
+    #stageMode { display: none; }
+    #stageMeta a { margin-left: 0; }
+  }
 
   /* ── Buttons ─────────────────────────────────────────────────────── */
   .btn {
@@ -285,25 +293,24 @@
   .session-tab[aria-current="true"] { background: var(--cyan); color: var(--black); }
   .session-tab[aria-current="true"] * { color: var(--black) !important; }
 
-  .stage-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px 3ch;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
-    padding: 0 2ch;
-  }
-  .stage-who { display: flex; flex-wrap: wrap; gap: 0 2ch; }
-  #stageModel { color: var(--white); }
 
+  /*
+   * Two columns that fill the screen down to the key bar. Left: what is
+   * happening now (screen, status, playback, the move). Right: one tabbed
+   * window for the run's history and memory, scrolling inside itself.
+   */
   .arena-stage {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 48ch;
+    grid-template-columns: minmax(84ch, 1fr) minmax(44ch, 64ch);
     gap: 16px 2ch;
-    align-items: start;
+    align-items: stretch;
   }
-  @media (max-width: 1180px) {
+  .stage-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  @media (max-width: 1220px) {
     .arena-stage { grid-template-columns: minmax(0, 1fr); }
   }
 
@@ -341,7 +348,7 @@
   .statusline .v.hp-mid { color: var(--yellow); }
   .statusline .v.hp-low { color: var(--hi-red); }
   .statusline .v.score { color: var(--yellow); }
-  .statusline .where { flex-basis: 100%; color: var(--white); }
+  .statusline .where { color: var(--white); }
 
   .playback {
     display: flex;
@@ -391,12 +398,66 @@
   }
   .scrub:focus-visible { outline-offset: 4px; }
 
-  /* Right column */
+  .move-win {
+    flex: 1 1 auto;
+    min-height: 128px;
+    margin-top: 8px;
+  }
+  .move-win .prose { max-width: 88ch; }
+
+  /* Right column: one window, three tabs in its top border */
   .notebook {
     display: flex;
     flex-direction: column;
-    gap: 8px;
     min-width: 0;
+    min-height: 0;
+    padding-top: 32px;
+  }
+  @media (min-width: 1221px) {
+    /* The notebook takes the height the left column sets and scrolls inside. */
+    .notebook { contain: size; }
+  }
+  @media (max-width: 1220px) {
+    .notebook { height: min(80vh, 720px); }
+  }
+  .tabbar {
+    position: absolute;
+    top: -4px;
+    left: 2ch;
+    right: 2ch;
+    z-index: 1;
+    display: flex;
+    gap: 1ch;
+    pointer-events: none;
+  }
+  .side-tab {
+    height: var(--bar);
+    padding: 0 1ch;
+    border: 0;
+    background: var(--black);
+    color: var(--gray);
+    cursor: pointer;
+    white-space: nowrap;
+    pointer-events: auto;
+  }
+  .side-tab .hk { color: var(--yellow); }
+  .side-tab .count { color: var(--dim); }
+  .side-tab:hover { color: var(--white); }
+  .side-tab.fresh .count { color: var(--yellow); }
+  .side-tab[aria-selected="true"] { background: var(--cyan); color: var(--black); }
+  .side-tab[aria-selected="true"] .hk,
+  .side-tab[aria-selected="true"] .count { color: var(--black); }
+  .tabpanel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .tabpanel[hidden] { display: none; }
+  .panel-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
   }
   .prose {
     line-height: 20px;
@@ -436,7 +497,7 @@
     overflow-y: auto;
     white-space: pre-wrap;
   }
-  #stageNotes { white-space: pre-wrap; }
+  #stageNotes, .summary-body { white-space: pre-wrap; overflow-wrap: break-word; line-height: 20px; }
 
   /* Agent wiki panel + full-screen DOS wiki explorer */
   .wiki-activity {
@@ -452,7 +513,8 @@
     margin-bottom: 8px;
   }
   .wiki-pages {
-    max-height: 144px;
+    flex: 0 1 auto;
+    max-height: 176px;
     overflow-y: auto;
     margin: 0 -1ch 8px;
     border-bottom: 1px solid var(--dim);
@@ -485,8 +547,6 @@
   .wiki-row[aria-current="true"] .wmeta { color: var(--black); }
 
   .wiki-body {
-    max-height: 224px;
-    overflow-y: auto;
     white-space: pre-wrap;
     overflow-wrap: break-word;
     line-height: 20px;
@@ -571,13 +631,13 @@
   .wiki-close-btn:hover { text-decoration: underline; }
 
   .turn-log {
-    max-height: 448px;
-    overflow-y: auto;
+    position: relative;
     margin: 0 -1ch;
   }
   .turn-row {
     display: grid;
     grid-template-columns: 4ch 8ch minmax(0, 1fr);
+    align-items: start;
     gap: 1ch;
     width: 100%;
     padding: 4px 1ch;
@@ -589,7 +649,13 @@
   }
   .turn-row .n { text-align: right; }
   .turn-row .key { color: var(--white); overflow: hidden; white-space: pre; }
-  .turn-row .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .turn-row .t {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
   .turn-row:hover { background: var(--dim); color: var(--white); }
   .turn-row[aria-current="true"] { background: var(--cyan); color: var(--black); }
   .turn-row[aria-current="true"] .key { color: var(--black); }
@@ -747,20 +813,9 @@
 
       <div id="arenaStage" class="arena-stage" style="display:none;">
         <div class="stage-main">
-          <div class="stage-head">
-            <div class="stage-who">
-              <span id="stageModel">Model</span>
-              <span id="stageMode"></span>
-              <span id="stageRunId"></span>
-            </div>
-            <div class="view-tools">
-              <button class="btn btn-text" type="button" id="btnOpenWiki">Wiki</button>
-              <a class="btn btn-text" id="btnCast" target="_blank" rel="noopener">Download .cast</a>
-            </div>
-          </div>
-
           <div class="win double">
             <h1 class="win-label" id="stageTitle">Game</h1>
+            <span class="win-label bottom" id="stageMeta"><span id="stageMode"></span> <a id="btnCast" target="_blank" rel="noopener">Download .cast</a></span>
             <span class="win-label right" id="stageStatus"></span>
             <span class="win-label bottom right" id="stageGrid"></span>
             <div class="term-viewport" id="termViewport">
@@ -783,10 +838,8 @@
             <span class="step-readout" id="sliderLabel">0/0</span>
             <button class="btn btn-text" type="button" id="btnLiveTail">Jump to live</button>
           </div>
-        </div>
 
-        <aside class="notebook" aria-label="Agent">
-          <section class="win">
+          <section class="win move-win">
             <h2 class="win-label" id="moveTitle">Move</h2>
             <span class="win-label right" id="stageLatency"></span>
             <div class="move-keys">
@@ -800,24 +853,32 @@
               <div class="trace prose" id="stageReasoning"></div>
             </details>
           </section>
+        </div>
 
-          <section class="win" id="notesWrap">
-            <h2 class="win-label">Agent wiki</h2>
-            <span class="win-label right" id="wikiCount">empty</span>
+        <aside class="win notebook" aria-label="Run history and agent memory">
+          <div class="tabbar" role="tablist" aria-label="Agent panels">
+            <button class="side-tab" type="button" role="tab" id="tab-turns" data-side="turns" aria-controls="panel-turns" aria-selected="true"><span class="hk">T</span>urns <span class="count" id="logCount"></span></button>
+            <button class="side-tab" type="button" role="tab" id="tab-wiki" data-side="wiki" aria-controls="panel-wiki" aria-selected="false"><span class="hk">W</span>iki <span class="count" id="wikiCount"></span></button>
+            <button class="side-tab" type="button" role="tab" id="tab-summary" data-side="summary" aria-controls="panel-summary" aria-selected="false"><span class="hk">S</span>ummary <span class="count" id="summaryCount"></span></button>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-turns" data-side="turns" aria-labelledby="tab-turns">
+            <div class="turn-log panel-scroll" id="recentLog"></div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-wiki" data-side="wiki" aria-labelledby="tab-wiki" hidden>
             <div class="wiki-tools" id="wikiSideTools" style="display:none;">
-              <button class="btn btn-text" type="button" id="btnExpandWiki">Open full wiki [W]</button>
+              <button class="btn btn-text" type="button" id="btnExpandWiki">Full screen [F]</button>
               <button class="btn btn-text" type="button" id="btnRefreshWiki">Refresh</button>
             </div>
             <div class="wiki-pages" id="wikiSideList" style="display:none;"></div>
-            <div class="wiki-body prose" id="wikiSideBody"></div>
-            <div class="prose" id="stageNotes" style="display:none;"></div>
-          </section>
+            <div class="wiki-body prose panel-scroll" id="wikiSideBody"></div>
+            <div class="prose panel-scroll" id="stageNotes" style="display:none;"></div>
+          </div>
 
-          <section class="win">
-            <h2 class="win-label">Turn log</h2>
-            <span class="win-label right" id="logCount"></span>
-            <div class="turn-log" id="recentLog"></div>
-          </section>
+          <div class="tabpanel" role="tabpanel" id="panel-summary" data-side="summary" aria-labelledby="tab-summary" hidden>
+            <div class="summary-body panel-scroll" id="summaryBody"></div>
+          </div>
         </aside>
       </div>
     </section>
@@ -964,7 +1025,9 @@ const state = {
   wikiSummary: "",
   wikiSelected: null,
   wikiOpen: false,
+  wikiSig: null,
   lastNotesHash: "",
+  sideTab: "turns",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1078,7 +1141,8 @@ function fitStageTerminal() {
   const cols = Number(pre.dataset.cols || 80);
   const rows = Number(pre.dataset.rows || 24);
   const availW = vp.clientWidth;
-  const availH = Math.max(16 * rows, window.innerHeight - 280);
+  // Leave room below the screen for the status line, playback and the move.
+  const availH = Math.max(16 * rows, window.innerHeight - 416);
   let px = fitScreenFont(cols, rows, availW, availH);
   pre.style.fontSize = px + "px";
   // Verify against actual rendered glyph width (guards against subpixel rounding or fallback fonts)
@@ -1117,7 +1181,18 @@ function fitWallScreens() {
 window.addEventListener("resize", () => {
   fitStageTerminal();
   fitWallScreens();
+  sizeArena();
 });
+
+// The arena reaches down to the key bar; the notebook scrolls inside that height.
+function sizeArena() {
+  const stage = $("arenaStage");
+  if (!stage.offsetParent) return;
+  if (!matchMedia("(min-width: 1221px)").matches) { stage.style.minHeight = ""; return; }
+  const top = stage.getBoundingClientRect().top + window.scrollY;
+  const keybar = $("keyBar").offsetHeight || 0;
+  stage.style.minHeight = Math.max(0, Math.floor(window.innerHeight - top - keybar - 16)) + "px";
+}
 
 function statusWord(st) {
   return `<span class="st-${escHtml(st)}">${escHtml(STATUS_LABELS[st] || st)}</span>`;
@@ -1130,7 +1205,7 @@ function statusDot(st) {
 /* ── Views and the key bar ─────────────────────────────────────────── */
 
 const KEY_HINTS = {
-  arena: [["←→", "Step"], ["Home", "First"], ["End", "Latest"], ["Space", "Play"], ["W", "Wiki"], ["1-9", "Switch run"], ["L", "Leaderboard"], ["R", "Runs"]],
+  arena: [["←→", "Step"], ["Space", "Play"], ["End", "Latest"], ["T", "Turns"], ["W", "Wiki"], ["S", "Summary"], ["F", "Full wiki"], ["1-9", "Switch run"], ["L", "Leaderboard"], ["R", "Runs"]],
   leaderboard: [["Tab", "Move"], ["Enter", "Watch best run"], ["A", "Arena"], ["R", "Runs"]],
   history: [["Tab", "Move"], ["Enter", "Replay run"], ["A", "Arena"], ["L", "Leaderboard"]],
 };
@@ -1154,7 +1229,7 @@ function setTab(view, updateHash = true) {
     if (location.hash !== target) history.replaceState(null, "", target);
   }
   renderKeyBar();
-  if (view === "arena") requestAnimationFrame(() => { fitStageTerminal(); fitWallScreens(); });
+  if (view === "arena") requestAnimationFrame(() => { fitStageTerminal(); fitWallScreens(); sizeArena(); });
   if (view === "leaderboard") loadLeaderboard();
   if (view === "history") loadRuns();
 }
@@ -1321,6 +1396,7 @@ async function selectRun(runId, updateHash = true) {
 
   $("stageEmpty").style.display = "none";
   $("arenaStage").style.display = "grid";
+  sizeArena();
   if (updateHash && $("view-arena").classList.contains("active")) {
     history.replaceState(null, "", `#run/${encodeURIComponent(runId)}`);
   }
@@ -1368,7 +1444,7 @@ function renderSummaryHtml() {
   if (state.wikiSummary) {
     parts.push(`<span class="wiki-h"># Rolling episode summary</span>\n${renderWikiMarkdown(state.wikiSummary)}`);
   } else {
-    parts.push(`<span class="fg-dim">No compacted episode summary yet. Auto-compaction runs once rolling turn history reaches the compaction threshold.</span>`);
+    parts.push(`<span class="fg-dim">No summary yet. When the turn history grows too long for the model's context, the agent condenses it into a summary, and it appears here.</span>`);
   }
   if (state.wikiCompactions.length) {
     parts.push(`\n\n<span class="wiki-h"># Compaction log (${state.wikiCompactions.length})</span>`);
@@ -1391,6 +1467,7 @@ async function loadWiki(runId) {
     state.wikiPages = data.pages || [];
     state.wikiCompactions = data.compactions || [];
     state.wikiSummary = data.compacted_summary || "";
+    markFreshTabs(runId);
     const pageNames = new Set(state.wikiPages.map(p => p.page));
     const hasSummary = Boolean(state.wikiSummary || state.wikiCompactions.length);
     if (state.wikiSelected === "__summary__" && hasSummary) {
@@ -1429,28 +1506,50 @@ function closeWikiModal() {
   $("wikiModalBackdrop").classList.remove("open");
 }
 
+// A tab whose contents changed while another tab was showing gets a yellow count.
+function markFreshTabs(runId) {
+  const sig = {
+    run: runId,
+    wiki: state.wikiPages.map(p => `${p.page}:${p.bytes}`).join("|"),
+    summary: state.wikiCompactions.length,
+  };
+  const prev = state.wikiSig;
+  if (!prev || prev.run !== runId) {
+    $("tab-wiki").classList.remove("fresh");
+    $("tab-summary").classList.remove("fresh");
+  } else {
+    if (sig.wiki !== prev.wiki && state.sideTab !== "wiki") $("tab-wiki").classList.add("fresh");
+    if (sig.summary !== prev.summary && state.sideTab !== "summary") $("tab-summary").classList.add("fresh");
+  }
+  state.wikiSig = sig;
+}
+
+function wikiRowHtml(p, selected) {
+  return `<button type="button" class="wiki-row" data-wiki-page="${escHtml(p.page)}"${selected ? ' aria-current="true"' : ""} title="${escHtml(p.preview || p.page)}">` +
+    `<span class="wname">${escHtml(p.page)}</span>` +
+    `<span class="wmeta">${escHtml(formatBytes(p.bytes))}</span>` +
+    `</button>`;
+}
+
 function renderWiki() {
   const pages = sortedWikiPages();
   const hasSummary = Boolean(state.wikiSummary || state.wikiCompactions.length);
   const frame = state.trace[state.viewIdx] || null;
   const legacyNotes = (frame && frame.notes) || "";
 
-  const countParts = [];
-  if (pages.length) countParts.push(`${pages.length} ${pages.length === 1 ? "page" : "pages"}`);
-  if (state.wikiCompactions.length) countParts.push(`${state.wikiCompactions.length} compact`);
-  $("wikiCount").textContent = countParts.length ? countParts.join(" · ") : (legacyNotes ? "notes" : "empty");
+  $("wikiCount").textContent = pages.length ? String(pages.length) : "";
+  $("summaryCount").textContent = state.wikiCompactions.length ? String(state.wikiCompactions.length) : "";
+  $("summaryBody").innerHTML = renderSummaryHtml();
 
-  const btnHead = $("btnOpenWiki");
-  if (btnHead) {
-    btnHead.textContent = pages.length ? `Wiki (${pages.length})` : "Wiki";
-  }
+  // The Wiki tab always shows a page; the episode summary has its own tab.
+  const page = pages.find(p => p.page === state.wikiSelected)
+    || pages.find(p => p.page === "index") || pages[0] || null;
 
   const sideTools = $("wikiSideTools");
   const sideList = $("wikiSideList");
   const sideBody = $("wikiSideBody");
   const notesEl = $("stageNotes");
-
-  if (!pages.length && !hasSummary) {
+  if (!page) {
     sideTools.style.display = "none";
     sideList.style.display = "none";
     if (legacyNotes) {
@@ -1467,66 +1566,41 @@ function renderWiki() {
     sideTools.style.display = "flex";
     sideList.style.display = "block";
     sideBody.style.display = "block";
-
-    const navHtml = [];
-    for (const p of pages) {
-      const active = state.wikiSelected === p.page ? ' aria-current="true"' : "";
-      navHtml.push(
-        `<button type="button" class="wiki-row" data-wiki-page="${escHtml(p.page)}"${active} title="${escHtml(p.preview || p.page)}">` +
-        `<span class="wname">${escHtml(p.page)}</span>` +
-        `<span class="wmeta">${escHtml(formatBytes(p.bytes))}</span>` +
-        `</button>`
-      );
-    }
-    if (hasSummary) {
-      const active = state.wikiSelected === "__summary__" ? ' aria-current="true"' : "";
-      navHtml.push(
-        `<button type="button" class="wiki-row" data-wiki-page="__summary__"${active}>` +
-        `<span class="wname fg-yellow">* Episode summary</span>` +
-        `<span class="wmeta">${escHtml(state.wikiCompactions.length)}x</span>` +
-        `</button>`
-      );
-    }
-    const navStr = navHtml.join("");
-    sideList.innerHTML = navStr;
-
-    let bodyHtml = "";
-    let modalTitle = "";
-    let modalMeta = "";
-    if (state.wikiSelected === "__summary__") {
-      modalTitle = "Episode summary & auto-compaction";
-      modalMeta = `${state.wikiCompactions.length} compaction${state.wikiCompactions.length === 1 ? "" : "s"}`;
-      bodyHtml = renderSummaryHtml();
-    } else {
-      const cur = pages.find(p => p.page === state.wikiSelected) || pages[0];
-      if (cur) {
-        state.wikiSelected = cur.page;
-        modalTitle = `[[${cur.page}]]`;
-        modalMeta = `${cur.lines} lines · ${formatBytes(cur.bytes)}`;
-        bodyHtml = renderWikiMarkdown(cur.content || "");
-      }
-    }
-    sideBody.innerHTML = bodyHtml;
-
-    if (state.wikiOpen) {
-      const run = state.selectedRun;
-      $("wikiModalTitle").textContent = run ? `Agent wiki — ${run.model_name}` : "Agent wiki";
-      $("wikiModalFooter").textContent = `${pages.length} pages · ${formatBytes(pages.reduce((s, p) => s + (p.bytes || 0), 0))} total`;
-      $("wikiModalNav").innerHTML = navStr;
-      $("wikiModalPageTitle").textContent = modalTitle;
-      $("wikiModalPageMeta").textContent = modalMeta;
-      $("wikiModalBody").innerHTML = bodyHtml;
-    }
+    sideList.innerHTML = pages.map(p => wikiRowHtml(p, p === page)).join("");
+    sideBody.innerHTML = renderWikiMarkdown(page.content || "");
   }
 
-  if (state.wikiOpen && !pages.length && !hasSummary) {
-    const run = state.selectedRun;
-    $("wikiModalTitle").textContent = run ? `Agent wiki — ${run.model_name}` : "Agent wiki";
-    $("wikiModalFooter").textContent = "0 pages";
+  if (!state.wikiOpen) return;
+  const run = state.selectedRun;
+  $("wikiModalTitle").textContent = run ? `Agent wiki — ${run.model_name}` : "Agent wiki";
+  $("wikiModalFooter").textContent =
+    `${pages.length} ${pages.length === 1 ? "page" : "pages"} · ${formatBytes(pages.reduce((n, p) => n + (p.bytes || 0), 0))} total`;
+  if (!page && !hasSummary) {
     $("wikiModalNav").innerHTML = `<div class="fg-dim" style="padding:4px 1ch;">No pages yet</div>`;
     $("wikiModalPageTitle").textContent = "Empty wiki";
     $("wikiModalPageMeta").textContent = "";
     $("wikiModalBody").innerHTML = `<span class="fg-dim">The agent has not created any wiki pages in this run yet.</span>`;
+    return;
+  }
+  const showSummary = state.wikiSelected === "__summary__" || !page;
+  const nav = pages.map(p => wikiRowHtml(p, !showSummary && p === page));
+  if (hasSummary) {
+    nav.push(
+      `<button type="button" class="wiki-row" data-wiki-page="__summary__"${showSummary ? ' aria-current="true"' : ""}>` +
+      `<span class="wname fg-yellow">* Episode summary</span>` +
+      `<span class="wmeta">${escHtml(state.wikiCompactions.length)}x</span>` +
+      `</button>`
+    );
+  }
+  $("wikiModalNav").innerHTML = nav.join("");
+  if (showSummary) {
+    $("wikiModalPageTitle").textContent = "Episode summary & auto-compaction";
+    $("wikiModalPageMeta").textContent = `${state.wikiCompactions.length} compaction${state.wikiCompactions.length === 1 ? "" : "s"}`;
+    $("wikiModalBody").innerHTML = renderSummaryHtml();
+  } else {
+    $("wikiModalPageTitle").textContent = `[[${page.page}]]`;
+    $("wikiModalPageMeta").textContent = `${page.lines} lines · ${formatBytes(page.bytes)}`;
+    $("wikiModalBody").innerHTML = renderWikiMarkdown(page.content || "");
   }
 }
 
@@ -1540,14 +1614,13 @@ function renderStage() {
     score: run.score, game_turns: run.game_turns, status_flags: [],
   };
 
-  $("stageTitle").textContent = GAME_LABELS[run.game] || run.game;
+  $("stageTitle").textContent = `${run.model_name} playing ${GAME_LABELS[run.game] || run.game}`;
   $("stageStatus").innerHTML = `${statusDot(run.status)} ${statusWord(run.status)}`;
-  $("stageModel").textContent = run.model_name;
   const mode = [run.thinking ? "thinking on" : "thinking off"];
   if (run.vision) mode.push("vision");
   $("stageMode").textContent = mode.join(", ");
-  $("stageRunId").textContent = run.id;
   $("btnCast").href = `/api/runs/${encodeURIComponent(run.id)}/cast`;
+  $("btnCast").title = `Terminal recording of run ${run.id}`;
 
   const isLive = LIVE_STATUSES.includes(run.status);
   $("btnLiveTail").style.display = isLive ? "" : "none";
@@ -1631,11 +1704,11 @@ function renderStage() {
     }
   }
 
-  // Turn log
-  $("logCount").textContent = `${state.trace.length} turns`;
+  // Turn log: newest first, a window of turns around the one on screen
+  $("logCount").textContent = state.trace.length ? String(state.trace.length) : "";
   const logEl = $("recentLog");
-  const end = Math.min(state.trace.length, Math.max(24, state.viewIdx + 4));
-  const start = Math.max(0, end - 24);
+  const end = Math.min(state.trace.length, Math.max(120, state.viewIdx + 40));
+  const start = Math.max(0, end - 120);
   const rows = [];
   for (let i = end - 1; i >= start; i--) {
     const f = state.trace[i];
@@ -1649,6 +1722,43 @@ function renderStage() {
   logEl.querySelectorAll(".turn-row").forEach(el => {
     el.onclick = () => stepTo(Number(el.dataset.idx));
   });
+  // While following a live run the newest turn is on top; don't pull a reader back up.
+  if (!state.tailing) keepCurrentTurnVisible();
+}
+
+function keepCurrentTurnVisible() {
+  const logEl = $("recentLog");
+  const cur = logEl.querySelector('.turn-row[aria-current="true"]');
+  if (!cur || !logEl.clientHeight) return;
+  if (cur.offsetTop < logEl.scrollTop) {
+    logEl.scrollTop = cur.offsetTop;
+  } else if (cur.offsetTop + cur.offsetHeight > logEl.scrollTop + logEl.clientHeight) {
+    logEl.scrollTop = cur.offsetTop + cur.offsetHeight - logEl.clientHeight;
+  }
+}
+
+/* ── Notebook tabs ─────────────────────────────────────────────────── */
+
+const SIDE_TABS = ["turns", "wiki", "summary"];
+
+function setSideTab(name) {
+  if (!SIDE_TABS.includes(name)) name = "turns";
+  state.sideTab = name;
+  try { localStorage.setItem("roguebench.sideTab", name); } catch {}
+  document.querySelectorAll(".side-tab").forEach(t => {
+    const on = t.dataset.side === name;
+    t.setAttribute("aria-selected", String(on));
+    if (on) t.classList.remove("fresh");
+  });
+  document.querySelectorAll(".tabpanel").forEach(panel => { panel.hidden = panel.dataset.side !== name; });
+  if (name === "turns") keepCurrentTurnVisible();
+}
+
+document.querySelectorAll(".side-tab").forEach(t => t.addEventListener("click", () => setSideTab(t.dataset.side)));
+{
+  let saved = "turns";
+  try { saved = localStorage.getItem("roguebench.sideTab") || "turns"; } catch {}
+  setSideTab(saved);
 }
 
 new ResizeObserver(() => fitStageTerminal()).observe($("termViewport"));
@@ -1717,7 +1827,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (state.wikiOpen) {
-    if (k === "w" || k === "W") { e.preventDefault(); closeWikiModal(); }
+    if (k === "f" || k === "F") { e.preventDefault(); closeWikiModal(); }
     return;
   }
   if (k === "a" || k === "A") { setTab("arena"); return; }
@@ -1731,10 +1841,10 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.view !== "arena") return;
-  if ((k === "w" || k === "W") && state.selectedRunId) {
-    e.preventDefault();
-    openWikiModal();
-    return;
+  if (state.selectedRunId) {
+    const tab = { t: "turns", w: "wiki", s: "summary" }[k.toLowerCase()];
+    if (tab) { e.preventDefault(); setSideTab(tab); return; }
+    if (k === "f" || k === "F") { e.preventDefault(); openWikiModal(); return; }
   }
   if (/^[1-9]$/.test(k)) {
     const id = state.quickIds[Number(k) - 1];
@@ -1822,14 +1932,14 @@ document.addEventListener("click", (e) => {
   const wikiBtn = e.target.closest("[data-wiki-page]");
   if (wikiBtn) {
     e.stopPropagation();
-    selectWikiPage(wikiBtn.dataset.wikiPage, wikiBtn.dataset.wikiOpen === "1");
+    selectWikiPage(wikiBtn.dataset.wikiPage);
+    if (wikiBtn.dataset.wikiOpen === "1") setSideTab("wiki");
     return;
   }
   const target = e.target.closest("[data-run-id]");
   if (target) openReplay(target.dataset.runId);
 });
 
-$("btnOpenWiki").onclick = () => openWikiModal();
 $("btnExpandWiki").onclick = () => openWikiModal();
 $("btnRefreshWiki").onclick = () => loadWiki(state.selectedRunId);
 $("btnCloseWiki").onclick = () => closeWikiModal();
