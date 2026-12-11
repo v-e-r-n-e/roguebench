@@ -595,8 +595,8 @@ function statusWord(st) {
   return `<span class="st-${esc(st)}">${esc(STATUS_LABELS[st] || st)}</span>`;
 }
 
-async function api(url, opts) {
-  const res = await fetch(url, opts);
+async function api(url, opts = {}) {
+  const res = await fetch(url, { credentials: "same-origin", cache: "no-store", ...opts });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
   return data;
