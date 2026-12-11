@@ -198,10 +198,10 @@ class NetHackAdapter(GameAdapter):
                 "do you want your possessions identified",
                 "goodbye ",
                 "rest in peace",
-                "you ascend",
+                "you ascend to the status of demigod",
             )
         ):
-            if "you ascend" in lower:
+            if "you ascend to the status of demigod" in lower:
                 stats.won = True
                 stats.phase = "won"
             else:
@@ -225,7 +225,6 @@ class NetHackAdapter(GameAdapter):
                 if "death" in fields:
                     last_stats.cause_of_death = fields["death"]
                     last_stats.alive = False
-                    last_stats.phase = "won" if "ascended" in fields["death"].lower() else "dead"
-                    if "ascended" in fields["death"].lower():
-                        last_stats.won = True
+                    last_stats.won = fields["death"].strip().lower() == "ascended"
+                    last_stats.phase = "won" if last_stats.won else "dead"
         return last_stats

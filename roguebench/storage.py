@@ -13,6 +13,12 @@ from roguebench.config import DATA_DIR
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS benchmark_suites (
+    id TEXT PRIMARY KEY,
+    plan TEXT NOT NULL,
+    results TEXT
+);
+
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -107,9 +113,14 @@ class Storage:
                 if col not in cols:
                     conn.execute(f"ALTER TABLE runs ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_agent ON runs(agent_id, attempt_num)")
+            for column in ("locked", "keystrokes", "invalid_actions", "requests", "recoveries"):
+                if column not in cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+            if "request_settings" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN request_settings TEXT NOT NULL DEFAULT '[]'")
             # Mark any orphaned 'running' runs from a prior crash as stopped
             conn.execute(
-                "UPDATE runs SET status='stopped', updated_at=? WHERE status IN ('starting', 'running', 'paused')",
+                "UPDATE runs SET status='stopped', updated_at=? WHERE locked=0 AND status IN ('starting', 'running', 'paused')",
                 (time.time(),),
             )
 
@@ -234,6 +245,8 @@ class Storage:
         import shutil
 
         with self._lock, self._connect() as conn:
+            if conn.execute("SELECT 1 FROM runs WHERE agent_id=? AND locked=1", (agent_id,)).fetchone():
+                return False
             run_ids = [r[0] for r in conn.execute("SELECT id FROM runs WHERE agent_id=?", (agent_id,)).fetchall()]
             conn.execute("DELETE FROM runs WHERE agent_id=?", (agent_id,))
             cur = conn.execute("DELETE FROM agents WHERE id=?", (agent_id,))
@@ -283,7 +296,9 @@ class Storage:
         import shutil
 
         with self._lock, self._connect() as conn:
-            cur = conn.execute("DELETE FROM runs WHERE id=?", (run_id,))
+            cur = conn.execute("DELETE FROM runs WHERE id=? AND locked=0", (run_id,))
+            if not cur.rowcount:
+                return False
             deleted = cur.rowcount > 0
         rdir = self.runs_dir / run_id
         if rdir.exists():
@@ -333,87 +348,27 @@ class Storage:
                     continue
         return items
 
-    def get_leaderboard(self) -> dict:
-        """Aggregate cross-game leaderboard grouped by (model_name, thinking, vision)."""
+    def register_suite(self, plan: dict) -> None:
         with self._lock, self._connect() as conn:
-            rows = [dict(r) for r in conn.execute("SELECT * FROM runs WHERE steps > 0 ORDER BY created_at DESC").fetchall()]
+            conn.execute("INSERT INTO benchmark_suites(id, plan) VALUES (?, ?)",
+                         (plan["id"], json.dumps(plan)))
 
-        games_order = ["adom", "nethack", "dcss", "brogue", "angband"]
-        grouped: dict[tuple[str, int, int], dict] = {}
-
-        for r in rows:
-            key = (r["model_name"], int(r["thinking"]), int(r["vision"]))
-            entry = grouped.setdefault(
-                key,
-                {
-                    "model_name": r["model_name"],
-                    "provider": r["provider"],
-                    "thinking": bool(r["thinking"]),
-                    "vision": bool(r["vision"]),
-                    "total_runs": 0,
-                    "wins": 0,
-                    "avg_tok_per_s": [],
-                    "games": {},
-                },
+    def seal_suite(self, suite_id: str, results: list[dict]) -> None:
+        with self._lock, self._connect() as conn:
+            updated = conn.execute(
+                "UPDATE benchmark_suites SET results=? WHERE id=? AND results IS NULL",
+                (json.dumps(results), suite_id),
             )
-            entry["total_runs"] += 1
-            if r["won"]:
-                entry["wins"] += 1
-            if r["avg_tok_per_s"] > 0:
-                entry["avg_tok_per_s"].append(r["avg_tok_per_s"])
+            if not updated.rowcount:
+                raise ValueError("Unknown or already finalized benchmark suite")
 
-            g = r["game"]
-            glist = entry["games"].setdefault(g, [])
-            glist.append(r)
+    def get_leaderboard(self) -> dict:
+        from roguebench.benchmark import leaderboard
 
-        leaderboard_rows = []
-        for entry in grouped.values():
-            per_game: dict[str, dict] = {}
-            norm_scores = []
-            for g in games_order:
-                gruns = entry["games"].get(g, [])
-                if not gruns:
-                    continue
-                best = max(gruns, key=lambda x: (x["normalized_score"], x["score"], x["max_depth"], x["game_turns"]))
-                mean_norm = round(sum(x["normalized_score"] for x in gruns) / len(gruns), 2)
-                norm_scores.append(mean_norm)
-                per_game[g] = {
-                    "runs": len(gruns),
-                    "mean_norm": mean_norm,
-                    "best_norm": best["normalized_score"],
-                    "best_score": best["score"],
-                    "best_depth": best["max_depth"],
-                    "best_xl": best["xp_level"],
-                    "best_turns": best["game_turns"],
-                    "best_run_id": best["id"],
-                    "wins": sum(1 for x in gruns if x["won"]),
-                }
-
-            composite = round(sum(norm_scores) / len(games_order), 2) if norm_scores else 0.0
-            mean_covered = round(sum(norm_scores) / len(norm_scores), 2) if norm_scores else 0.0
-            tps_list = entry["avg_tok_per_s"]
-            leaderboard_rows.append(
-                {
-                    "model_name": entry["model_name"],
-                    "provider": entry["provider"],
-                    "thinking": entry["thinking"],
-                    "vision": entry["vision"],
-                    "games_covered": len(per_game),
-                    "total_runs": entry["total_runs"],
-                    "wins": entry["wins"],
-                    "composite_score": composite,
-                    "mean_covered_score": mean_covered,
-                    "avg_tok_per_s": round(sum(tps_list) / len(tps_list), 1) if tps_list else 0.0,
-                    "per_game": per_game,
-                }
-            )
-
-        leaderboard_rows.sort(key=lambda x: (x["composite_score"], x["mean_covered_score"], x["total_runs"]), reverse=True)
-        return {
-            "games": games_order,
-            "generated_at": time.time(),
-            "entries": leaderboard_rows,
-        }
+        with self._lock, self._connect() as conn:
+            suites = conn.execute("SELECT plan, results FROM benchmark_suites ORDER BY rowid").fetchall()
+        return leaderboard([(json.loads(plan), json.loads(results) if results else None)
+                            for plan, results in suites])
 
     def export_static_bundle(self, out_dir: Path, max_runs: int = 50) -> Path:
         """Export leaderboard + run metadata + traces as static JSON for publishing online."""

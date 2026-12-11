@@ -118,7 +118,7 @@ def test_dcss_hud_parser():
     ]
     st = dcss.parse_screen(_snap(lines, 80, 24))
     assert st.hp == 24 and st.max_hp == 28
-    assert st.depth == 2 and st.xp_level == 2 and st.gold == 57 and st.game_turns == 185
+    assert st.depth == 2 and st.xp_level == 2 and st.gold == 57 and st.elapsed_game_time == 185.4 and st.game_turns == 0
 
 
 def test_brogue_hud_parser():

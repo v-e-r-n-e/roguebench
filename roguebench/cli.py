@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from roguebench.benchmark import run_suite
 from roguebench.config import RunConfig, load_custom_models
 from roguebench.games import ADAPTERS, list_adapters
 from roguebench.runner import RunManager
@@ -85,45 +86,24 @@ def cmd_bench(args: argparse.Namespace) -> None:
     storage = Storage()
     mgr = RunManager(storage)
     games = list(ADAPTERS.keys()) if args.games == "all" else [g.strip() for g in args.games.split(",") if g.strip()]
-    res = mgr.launch_suite(
-        games=games,
-        model_preset=args.preset,
-        model_override=args.model,
-        base_url_override=args.base_url,
-        provider_override=args.provider,
-        enable_thinking=args.thinking,
-        vision=args.vision,
-        max_steps=args.max_steps,
-        seed=args.seed,
+
+    cfg = RunConfig(
+        game=games[0] if games else "", model_preset=args.preset,
+        model_override=args.model, base_url_override=args.base_url,
+        provider_override=args.provider, enable_thinking=args.thinking,
+        vision=args.vision, max_steps=args.max_steps, seed=args.seed,
     )
-    print(f"[roguebench] Launched suite {res['suite_id']} -> runs: {res['run_ids']}")
-    if res["errors"]:
-        print(f"[roguebench] Errors: {res['errors']}")
-
-    handles = [mgr.get_handle(rid) for rid in res["run_ids"]]
     try:
-        while any(h and h.thread and h.thread.is_alive() for h in handles):
-            parts = []
-            for h in handles:
-                if not h:
-                    continue
-                step = h.last_frame["step"] if h.last_frame else 0
-                parts.append(f"{h.config.game}:{step}({h.status})")
-            print("  " + " | ".join(parts), flush=True)
-            time.sleep(2.0)
-    except KeyboardInterrupt:
-        print("\n[roguebench] Stopping suite...")
-        mgr.shutdown_all()
-
-    print("\n=== Suite Results ===")
-    for rid in res["run_ids"]:
-        r = storage.get_run(rid)
-        if r:
-            print(
-                f"  {r['game']:<10} status={r['status']:<10} norm={r['normalized_score']:5.1f} "
-                f"score={r['score']:<6} depth={r['max_depth']} xl={r['xp_level']} turns={r['game_turns']} "
-                f"tok/s={r['avg_tok_per_s']} {r['cause_of_death']}"
-            )
+        result = run_suite(
+            mgr, games, cfg, args.trials, args.training_lives, args.baseline,
+            rates=tuple(args.usd_per_million) if args.usd_per_million else None,
+            progress=lambda msg: print(msg, file=sys.stderr, flush=True),
+        )
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(json.dumps(result, indent=2))
+    if result["state"] == "incomplete":
+        raise SystemExit(1)
 
 
 def cmd_leaderboard(_args: argparse.Namespace) -> None:
@@ -183,6 +163,11 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--vision", action="store_true")
     p_bench.add_argument("--max-steps", type=int, default=300)
     p_bench.add_argument("--seed", type=int, default=42)
+    p_bench.add_argument("--trials", type=int, default=1, help="Independent trials per game (1 is a pilot)")
+    p_bench.add_argument("--training-lives", type=int, default=0, help="Prior lives per evaluation, on separate seeds")
+    p_bench.add_argument("--baseline", choices=("idle", "random", "scripted"), help="Local policy without API calls")
+    p_bench.add_argument("--usd-per-million", nargs=2, type=float, metavar=("INPUT", "OUTPUT"),
+                         help="Estimate gross token cost before cache discounts")
     p_bench.set_defaults(func=cmd_bench)
 
     p_lb = sub.add_parser("leaderboard", help="Print JSON leaderboard")

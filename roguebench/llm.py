@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from roguebench.config import ModelSpec
-from roguebench.pty_term import ScreenSnapshot
+from roguebench.pty_term import ScreenSnapshot, TOKEN_RE, encode_keys
 
 
 VGA_FONT_PATH = Path(__file__).resolve().parent / "static" / "ibm_vga_9x16.ttf"
@@ -254,7 +254,7 @@ def parse_agent_decision_full(
     text = (raw_text or "").strip()
     obj = parse_json_object(text)
     if obj is not None and ("keys" in obj or "wiki" in obj):
-        keys = str(obj.get("keys", "")) if obj.get("keys") is not None else ""
+        keys = obj.get("keys") if isinstance(obj.get("keys"), str) else ""
         thought = str(obj.get("thought", "")).strip()
         notes_val = obj.get("notes")
         notes = str(notes_val).strip() if notes_val is not None and str(notes_val).strip() else None
@@ -276,7 +276,7 @@ def parse_agent_decision_full(
     if lm:
         return lm.group(1).strip().strip("`'\""), text[:240], None, None, None
 
-    return "<SPACE>", f"[fallback parse] {text[:200]}", None, None, None
+    return "", f"[fallback parse] {text[:200]}", None, None, None
 
 
 def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
@@ -369,6 +369,10 @@ class LLMClient:
         self.cache_key: str | None = None
         self.cache_read_tokens = 0
         self.cache_write_tokens = 0
+        self.locked = False
+        self.requests = 0
+        self.recoveries = 0
+        self.request_settings: list[dict] = []
         # The lowest reasoning_effort an OpenAI model turned out to accept, once one refuses ours
         self._effort_floor: str | None = None
 
@@ -419,6 +423,13 @@ class LLMClient:
         attempt = 0
         while True:
             try:
+                self.requests += 1
+                settings = {key: payload[key] for key in (
+                    "model", "temperature", "max_tokens", "max_completion_tokens", "reasoning_effort",
+                    "thinking", "chat_template_kwargs", "output_config",
+                ) if key in payload}
+                if settings not in self.request_settings:
+                    self.request_settings.append(settings)
                 resp = self._send(url, headers, payload)
                 if resp.status_code < 400:
                     return resp
@@ -460,8 +471,9 @@ class LLMClient:
             raw_content, reasoning, p_tok, c_tok = self._call_openai_compat(system_prompt, messages, thinking, mtok)
 
         # If thinking mode exhausted max_tokens before emitting any JSON content, do one fast
-        # non-thinking recovery call so we never silently fall back to sending <SPACE>.
-        if not raw_content.strip() and thinking:
+        # non-thinking recovery call in exploratory play only.
+        if not raw_content.strip() and thinking and not self.locked:
+            self.recoveries += 1
             hint_tail = reasoning[-1200:].strip() if reasoning else ""
             recovery_note = (
                 "Your previous response exhausted the thinking token budget before outputting JSON. "
@@ -487,9 +499,20 @@ class LLMClient:
         tok_per_s = round(c_tok / elapsed_s, 1) if c_tok > 0 else 0.0
 
         keys, thought, notes, scratchpad_patch, wiki_ops = parse_agent_decision_full(raw_content)
-        # Keep key bursts bounded so an agent never spams 50 blind keys in a single turn
-        if len(keys) > 24:
-            keys = keys[:24]
+        # Reject a whole invalid action. Slicing a token can inject literal keystrokes.
+        if self.locked:
+            try:
+                obj = json.loads(raw_content)
+            except ValueError:
+                obj = None
+            if not isinstance(obj, dict) or not isinstance(obj.get("keys"), str):
+                keys, wiki_ops, scratchpad_patch, notes = "", None, None, None
+        limit = 3 if self.locked else 24
+        if (len(keys) > limit * 12 or not keys.isprintable()
+                or len(encode_keys(keys)) > limit
+                or any(len(encode_keys(token.group())) != 1 for token in TOKEN_RE.finditer(keys))):
+            keys, wiki_ops, scratchpad_patch, notes = "", None, None, None
+            thought = "[invalid key sequence] " + thought
 
         return AgentDecision(
             keys=keys,

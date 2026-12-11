@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 from roguebench.config import SYSROOT_DIR
@@ -13,8 +14,8 @@ from roguebench.pty_term import ScreenSnapshot
 LVL_RE = re.compile(r"LEVEL\s+(\d+)")
 EXP_RE = re.compile(r"EXP\s+(\d+)")
 AU_RE = re.compile(r"AU\s+(\d+)")
-HP_RE = re.compile(r"HP\s+(-?\d+)/(\d+)")
-SP_RE = re.compile(r"SP\s+(\d+)/(\d+)")
+HP_RE = re.compile(r"HP\s+(-?\d+)/\s*(\d+)")
+SP_RE = re.compile(r"SP\s+(\d+)/\s*(\d+)")
 DEPTH_FT_RE = re.compile(r"(\d+)'")
 
 
@@ -85,6 +86,10 @@ class AngbandAdapter(GameAdapter):
                 if (share_dir / sub).exists():
                     cmd.append(f"-d{sub}={share_dir / sub}")
         cmd.append(f"-duser={user_dir}")
+        # The native Mac build resolves its default directories from the account,
+        # ignoring HOME. Debian multiuser builds reject these extra overrides.
+        if sys.platform == "darwin":
+            cmd.extend(f"-d{sub}={var_dir / sub}" for sub in ("save", "scores", "panic", "archive"))
 
         return LaunchSpec(
             cmd=cmd,
@@ -128,7 +133,7 @@ class AngbandAdapter(GameAdapter):
             location=prev.location if prev else "",
             gold=prev.gold if prev else 0,
             score=prev.score if prev else 0,
-            game_turns=(prev.game_turns + 1) if (prev and prev.phase == "playing") else 0,
+            game_turns=prev.game_turns if prev else 0,
             phase=prev.phase if prev else "menu",
         )
 
@@ -189,7 +194,11 @@ class AngbandAdapter(GameAdapter):
                         stats.cause_of_death = line.strip()[:160]
                         break
 
-        if stats.phase in ("playing", "dead"):
+        if stats.phase == "playing" and ("you have won the game!" in lower or "***WINNER***" in sidebar):
+            stats.phase = "won"
+            stats.won = True
+
+        if stats.phase in ("playing", "dead", "won"):
             stats.score = max(stats.score, (stats.xp or 0) + stats.gold // 2 + stats.depth * 250)
 
         return stats

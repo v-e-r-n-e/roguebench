@@ -24,11 +24,12 @@ class GameStats:
     gold: int = 0
     score: int = 0
     game_turns: int = 0
+    elapsed_game_time: float | None = None
     status_flags: list[str] = field(default_factory=list)
     alive: bool = True
     won: bool = False
     cause_of_death: str = ""
-    phase: str = "menu"  # menu | playing | dead | won
+    phase: str = "menu"  # menu | playing | dead | left | won
 
     def to_dict(self) -> dict:
         return {
@@ -43,6 +44,7 @@ class GameStats:
             "gold": self.gold,
             "score": self.score,
             "game_turns": self.game_turns,
+            "elapsed_game_time": self.elapsed_game_time,
             "status_flags": self.status_flags,
             "alive": self.alive,
             "won": self.won,
@@ -125,15 +127,37 @@ class GameAdapter(ABC):
         return last_stats
 
     def normalized_score(self, stats: GameStats) -> float:
-        """Compute a 0..100 milestone-weighted RogueBench score for cross-game comparison."""
+        """Protocol v2. Only observed progress can earn partial credit."""
         if stats.won:
             return 100.0
-        # Base milestone formula: playing (+5), depth progression, XP levels, survival turns, gold/score
-        pts = 0.0
-        if stats.phase in ("playing", "dead"):
-            pts += 5.0
-        pts += min(35.0, max(0, stats.depth) * 4.5)
-        pts += min(25.0, max(0, (stats.xp_level or 1) - 1) * 3.5)
-        pts += min(20.0, (stats.game_turns / 50.0) * 1.5)
-        pts += min(15.0, (stats.score / 500.0) if stats.score > 0 else (stats.gold / 100.0))
-        return round(min(99.0, pts), 2)
+        if stats.phase not in ("playing", "dead", "left"):
+            return 0.0
+        depth, level = MILESTONES[self.id]
+        progress = _curve(stats.depth, depth) + _curve(stats.xp_level or 1, level)
+        if not stats.alive or stats.phase in ("dead", "left"):
+            progress *= 0.8
+        return round(progress, 2)
+
+
+# Provisional (milestone, points) anchors. Reserve the last 10 points for victory.
+# Each game starts at zero, with no reward for elapsed time, polling, or starting gold.
+MILESTONES = {
+    "adom": ([(0, 0), (1, 5), (5, 15), (20, 35), (50, 55)],
+             [(1, 0), (5, 10), (15, 20), (50, 35)]),
+    "nethack": ([(1, 0), (5, 15), (15, 30), (30, 45), (50, 60)],
+                [(1, 0), (5, 10), (12, 20), (30, 30)]),
+    "dcss": ([(1, 0), (4, 10), (10, 25), (15, 35)],
+             [(1, 0), (5, 10), (12, 25), (20, 40), (27, 55)]),
+    "brogue": ([(1, 0), (5, 20), (10, 40), (20, 70), (26, 90)], []),
+    "angband": ([(0, 0), (5, 10), (25, 25), (60, 40), (100, 55)],
+                [(1, 0), (10, 10), (30, 20), (50, 35)]),
+}
+
+
+def _curve(value: int, anchors: list[tuple[int, int]]) -> float:
+    if not anchors or value <= anchors[0][0]:
+        return 0.0
+    for (x, y), (end, points) in zip(anchors, anchors[1:]):
+        if value <= end:
+            return y + (points - y) * (value - x) / (end - x)
+    return anchors[-1][1]

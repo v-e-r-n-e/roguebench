@@ -302,6 +302,7 @@ class PtyTerminal:
         self._start_ts = time.time()
         self._cast_fp = None
         self._raw_tail = bytearray()
+        self.keys_sent = 0
         self.app_cursor_keys = False
         self._mode_scan_tail = b""
 
@@ -445,7 +446,8 @@ class PtyTerminal:
         if self.master_fd is None or not self.is_alive():
             return
         try:
-            os.write(self.master_fd, data)
+            if os.write(self.master_fd, data) == len(data):
+                self.keys_sent += 1
         except OSError:
             pass
 
@@ -561,9 +563,8 @@ class PtyTerminal:
             coord_str = "/".join(f"({x},{y})" for x, y in coords[:3])
             color_hints.append(f"{color} '{ch}'@{coord_str}")
 
-        plain = "\n".join(lines)
         digest = hashlib.sha1(
-            f"{plain}\n{self.screen.cursor.x},{self.screen.cursor.y}".encode("utf-8")
+            repr((rich_rows, self.screen.cursor.x, self.screen.cursor.y, self.app_cursor_keys)).encode("utf-8")
         ).hexdigest()[:12]
 
         return ScreenSnapshot(

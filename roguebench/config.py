@@ -262,11 +262,14 @@ class RunConfig:
     auto_next_life: bool = False
     max_lives: int = 0  # 0 = unlimited when auto_next_life is True
     suite_id: str | None = None
+    locked: bool = False
     extra: dict = field(default_factory=dict)
 
     def resolve_model(self) -> ModelSpec:
         presets = load_custom_models()
-        base = presets.get(self.model_preset, presets["ds41-flash"])
+        if self.model_preset not in presets:
+            raise ValueError(f"Unknown model preset: {self.model_preset}")
+        base = presets[self.model_preset]
         base_url = self.base_url_override or base.base_url
         provider = self.provider_override or base.provider
         if self.base_url_override and not self.provider_override:

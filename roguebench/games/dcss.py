@@ -15,6 +15,7 @@ MP_RE = re.compile(r"Magic:\s*(\d+)/(\d+)")
 XL_RE = re.compile(r"XL:\s*(\d+)")
 PLACE_RE = re.compile(r"Place:\s*([A-Za-z0-9: _'-]+)")
 DEPTH_RE = re.compile(r":(\d+)")
+TURN_RE = re.compile(r"Turn:\s*(\d+)")
 TIME_RE = re.compile(r"Time:\s*(\d+(?:\.\d+)?)")
 GOLD_RE = re.compile(r"Gold:\s*(\d+)")
 
@@ -67,6 +68,7 @@ class DcssAdapter(GameAdapter):
                     "auto_butcher = true",
                     "default_manual_training = false",
                     "show_more = false",
+                    "show_game_time = false",
                     "small_more = true",
                     "char_set = ascii",
                     "use_fake_cursor = true",
@@ -136,6 +138,7 @@ class DcssAdapter(GameAdapter):
             gold=prev.gold if prev else 0,
             score=prev.score if prev else 0,
             game_turns=prev.game_turns if prev else 0,
+            elapsed_game_time=prev.elapsed_game_time if prev else None,
             phase=prev.phase if prev else "menu",
         )
 
@@ -169,23 +172,26 @@ class DcssAdapter(GameAdapter):
             if dm:
                 stats.depth = max(stats.depth, int(dm.group(1)))
 
+        m_turn = TURN_RE.search(text)
+        if m_turn:
+            stats.game_turns = max(stats.game_turns, int(m_turn.group(1)))
         m_time = TIME_RE.search(text)
         if m_time:
-            stats.game_turns = max(stats.game_turns, int(float(m_time.group(1))))
+            stats.elapsed_game_time = float(m_time.group(1))
 
         m_gold = GOLD_RE.search(text)
         if m_gold:
             stats.gold = int(m_gold.group(1))
 
-        if any(m in lower for m in ("you die...", "you have escaped!", "high scores:", "press enter to continue")):
-            if "you have escaped!" in lower:
-                stats.won = True
-                stats.phase = "won"
-            elif "you die" in lower or "high scores:" in lower:
-                stats.alive = False
-                stats.phase = "dead"
+        if "you have escaped!" in lower:
+            # The same message appears when leaving without the Orb.
+            stats.alive = False
+            stats.phase = "left"
+        elif "you die..." in lower:
+            stats.alive = False
+            stats.phase = "dead"
 
-        if stats.phase in ("playing", "dead") and stats.score == 0:
+        if stats.phase in ("playing", "dead", "left"):
             stats.score = stats.gold + stats.depth * 300 + (stats.xp_level or 1) * 150
 
         return stats
@@ -200,18 +206,25 @@ class DcssAdapter(GameAdapter):
         content = txts[0].read_text(encoding="utf-8", errors="ignore")
         m_score = re.search(r"^\s*(\d+)\s+\S+\s+the\s+", content, re.MULTILINE)
         if m_score:
-            last_stats.score = max(last_stats.score, int(m_score.group(1)))
+            last_stats.score = int(m_score.group(1))
         m_turns = re.search(r"lasted\s+[\d:]+\s+\((\d+)\s+turns\)", content)
         if m_turns:
             last_stats.game_turns = max(last_stats.game_turns, int(m_turns.group(1)))
         for line in content.splitlines()[:12]:
-            if any(k in line.lower() for k in ("slain by", "killed by", "succumbed", "starved", "escaped with the orb", "quit the game")):
+            outcome = line.strip().lower()
+            if outcome.startswith("escaped with the orb"):
+                last_stats.won = True
+                last_stats.alive = True
+                last_stats.phase = "won"
+            elif outcome.startswith(("left the dungeon", "got out of the dungeon",
+                                     "safely got out of the dungeon", "quit the game")):
+                last_stats.alive = False
+                last_stats.phase = "left"
+            elif any(k in outcome for k in ("slain by", "killed by", "succumbed", "starved")):
                 last_stats.cause_of_death = line.strip()
-                if "escaped with the orb" in line.lower():
-                    last_stats.won = True
-                    last_stats.phase = "won"
-                else:
-                    last_stats.alive = False
-                    last_stats.phase = "dead"
-                break
+                last_stats.alive = False
+                last_stats.phase = "dead"
+            else:
+                continue
+            break
         return last_stats

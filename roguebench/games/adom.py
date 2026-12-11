@@ -156,10 +156,6 @@ class AdomAdapter(GameAdapter):
             marker in lower
             for marker in (
                 "you die...",
-                "do you want to see the",
-                "high score list",
-                "summary of your",
-                "memorial file",
                 "died on level",
                 "was killed by",
                 "starved to death",
@@ -199,8 +195,6 @@ class AdomAdapter(GameAdapter):
         m_turn = TURN_RE.search(status_block)
         if m_turn:
             stats.game_turns = max(stats.game_turns, int(m_turn.group(1)))
-        elif stats.phase == "playing" and prev and prev.phase == "playing":
-            stats.game_turns = prev.game_turns + 1
 
         m_loc = LOC_RE.search(status_block)
         if m_loc:
@@ -209,8 +203,6 @@ class AdomAdapter(GameAdapter):
             dm = DEPTH_LOC_RE.search(loc)
             if dm:
                 stats.depth = max(stats.depth, int(dm.group(2)))
-            elif loc and loc not in ("Drakalor Chain", "DrCh"):
-                stats.depth = max(stats.depth, 1)
 
         # Hunger / status flags on bottom rows
         flags = []
@@ -220,7 +212,7 @@ class AdomAdapter(GameAdapter):
         stats.status_flags = flags
 
         # Rough live score estimate from XP + depth + turns until .flg is written
-        if stats.phase in ("playing", "dead") and stats.score == 0:
+        if stats.phase in ("playing", "dead"):
             stats.score = (stats.xp or 0) + stats.depth * 250 + stats.game_turns
 
         return stats
@@ -235,7 +227,7 @@ class AdomAdapter(GameAdapter):
         content = flgs[0].read_text(encoding="utf-8", errors="ignore")
         m_score = re.search(r"scored\s+(\d+)\s+points", content, re.IGNORECASE)
         if m_score:
-            last_stats.score = max(last_stats.score, int(m_score.group(1)))
+            last_stats.score = int(m_score.group(1))
         m_turns = re.search(r"survived for\s+(\d+)\s+turns", content, re.IGNORECASE)
         if m_turns:
             last_stats.game_turns = max(last_stats.game_turns, int(m_turns.group(1)))

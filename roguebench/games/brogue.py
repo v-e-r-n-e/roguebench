@@ -86,7 +86,7 @@ class BrogueAdapter(GameAdapter):
             location=prev.location if prev else "",
             gold=prev.gold if prev else 0,
             score=prev.score if prev else 0,
-            game_turns=(prev.game_turns + 1) if (prev and prev.phase == "playing") else 0,
+            game_turns=prev.game_turns if prev else 0,
             phase=prev.phase if prev else "menu",
         )
 
@@ -126,16 +126,37 @@ class BrogueAdapter(GameAdapter):
                 flags.append(flag)
         stats.status_flags = flags
 
-        if any(m in lower for m in ("you died", "killed by", "burned to death", "starved to death", "press space to continue")):
-            if "you died" in lower or "killed by" in lower or "starved" in lower or "burned to death" in lower:
+        death_markers = ("you die...", "you died", "killed by", "burned to death", "starved to death")
+        for line in snap.lines[:4]:
+            if stats.phase == "playing" and any(m in line.lower() for m in death_markers):
                 stats.alive = False
                 stats.phase = "dead"
-                for line in snap.lines[:4]:
-                    if any(k in line.lower() for k in ("died", "killed", "starved", "burned")):
-                        stats.cause_of_death = line.strip()[:160]
-                        break
-        if "escaped the dungeons of doom" in lower:
+                stats.cause_of_death = line.strip()[:160]
+                break
+        if re.search(r"congratulations; you have (?:escaped from|transcended) the dungeons of doom!", lower):
             stats.won = True
             stats.phase = "won"
 
         return stats
+
+    def parse_postmortem(self, run_dir: Path, last_stats: GameStats) -> GameStats:
+        for path in run_dir.rglob("*RunHistory.txt"):
+            rows = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if not rows:
+                continue
+            fields = rows[-1].split("\t")
+            if len(fields) != 9 or fields[2] not in ("Escaped", "Mastered", "Died", "Quit"):
+                continue
+            try:
+                score, gold, _, depth, turns = map(int, fields[4:])
+            except ValueError:
+                continue
+            last_stats.score, last_stats.gold = score, gold
+            last_stats.depth = max(last_stats.depth, depth)
+            last_stats.game_turns = turns
+            last_stats.won = fields[2] in ("Escaped", "Mastered")
+            last_stats.alive = last_stats.won
+            last_stats.phase = "won" if last_stats.won else "left" if fields[2] == "Quit" else "dead"
+            last_stats.cause_of_death = fields[3] if fields[2] == "Died" else ""
+            break
+        return last_stats

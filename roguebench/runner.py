@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from roguebench.config import RunConfig
+from roguebench.benchmark import baseline_decision
+from roguebench.config import ModelSpec, RunConfig
 from roguebench.games import GameStats, get_adapter
 from roguebench.llm import LLMClient, _extract_wiki_ops, parse_json_object, render_screen_png_b64
 from roguebench.pty_term import PtyTerminal, ScreenSnapshot
@@ -143,8 +144,13 @@ KEYSTROKE RULES:
 - Prefer one key per turn, or a short sequence (2-3 keys) when you are certain of every step. Never send long blind chains.
 - If the screen is asking for something (a menu choice, more text to page through, a yes/no question, a direction, a name), answer that first.
 - Menus mark each option's key with a highlighted letter. Plain text hides the highlight, so the observation lists them under MENU HOTKEYS (e.g. 'O = Options'): send exactly that letter, matching its case.
-- If the system tells you a key did nothing, do not send it again on that screen: read the screen and try something different.
+- An unchanged screen can hide game progress. Check prompts before repeating an action.
 """
+
+LOCKED_PROTOCOL = (
+    "At most three decoded keys per decision. Invalid decisions consume a step without input. "
+    "A special key such as <RIGHT> counts as one key."
+)
 
 COMPACTION_SYSTEM_PROMPT = """
 You are compacting older conversation history for an agent playing a terminal roguelike.
@@ -358,6 +364,7 @@ class LiveRunHandle:
     agent_id: str | None = None
     attempt_num: int = 1
     resume: bool = False
+    model: ModelSpec | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
     suspend_event: threading.Event = field(default_factory=threading.Event)
     pause_event: threading.Event = field(default_factory=threading.Event)
@@ -396,8 +403,9 @@ class LiveRunHandle:
             self.pause_event.clear()
 
     def enqueue_manual_keys(self, keys: str) -> None:
-        with self.manual_lock:
-            self.manual_queue.append(keys)
+        if not self.config.locked:
+            with self.manual_lock:
+                self.manual_queue.append(keys)
 
     def pop_manual_keys(self) -> str | None:
         with self.manual_lock:
@@ -472,7 +480,7 @@ class RunManager:
         row = self.storage.get_run(run_id)
         if not row:
             return False
-        if row["status"] in ("starting", "running", "paused", "dead", "won"):
+        if row["locked"] or row["status"] in ("starting", "running", "paused", "dead", "won", "left"):
             return False
         try:
             adapter = get_adapter(row["game"])
@@ -481,12 +489,12 @@ class RunManager:
         run_dir = self.storage.run_dir(run_id)
         return adapter.has_save_file(run_dir)
 
-    def create_agent(self, config: RunConfig) -> dict:
+    def create_agent(self, config: RunConfig, model: ModelSpec | None = None) -> dict:
         """Create a persistent Agent entity that owns a lifelong wiki across attempts/lives."""
         adapter = get_adapter(config.game)
-        model = config.resolve_model()
+        model = model or config.resolve_model()
         slug = "".join(ch if ch.isalnum() else "-" for ch in model.model.lower()).strip("-")[:18] or "model"
-        agent_id = f"agt-{adapter.id}-{slug}-{uuid.uuid4().hex[:4]}"
+        agent_id = f"agt-{adapter.id}-{slug}-{uuid.uuid4().hex[:12]}"
         mode_tag = " ".join(
             p for p in ("think" if model.default_thinking else "", "vision" if config.vision else "") if p
         )
@@ -494,6 +502,7 @@ class RunManager:
         name = (config.agent_name or "").strip() or default_name
 
         cfg_payload = {
+            "locked": config.locked,
             "game": config.game,
             "model_preset": config.model_preset,
             "model": model.model,
@@ -552,6 +561,8 @@ class RunManager:
         except Exception:
             pass
 
+        if raw_cfg.get("locked"):
+            raise RuntimeError("Benchmark lives are scheduled by their registered suite")
         cfg = RunConfig(
             game=agent["game"],
             model_preset=agent.get("model_preset") or raw_cfg.get("model_preset") or "llm-hub",
@@ -573,24 +584,31 @@ class RunManager:
         )
         return self.start_run(cfg)
 
-    def start_run(self, config: RunConfig) -> str:
+    def start_run(self, config: RunConfig, *, model: ModelSpec | None = None) -> str:
         adapter = get_adapter(config.game)
+        model = model or config.resolve_model()
+        if config.vision and not model.supports_vision:
+            raise ValueError("Vision requested for a text-only model preset")
+        if not adapter.supports_seed:
+            config.seed = None
         if not adapter.is_installed():
             raise RuntimeError(f"Game '{adapter.id}' is not installed on this host.")
 
         # Every run belongs to a persistent Agent (create one automatically if none specified)
         agent_id = config.agent_id
         if agent_id:
-            if not self.storage.get_agent(agent_id):
+            agent = self.storage.get_agent(agent_id)
+            if not agent:
                 raise RuntimeError(f"Agent '{agent_id}' not found.")
+            if bool(json.loads(agent["config_json"]).get("locked")) != config.locked:
+                raise RuntimeError("Benchmark memory is isolated from exploratory runs")
         else:
-            agent = self.create_agent(config)
+            agent = self.create_agent(config, model)
             agent_id = agent["id"]
             config.agent_id = agent_id
 
         attempt_num = self.storage.next_attempt_num(agent_id)
-        model = config.resolve_model()
-        run_id = f"{adapter.id}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+        run_id = f"{adapter.id}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:12]}"
 
         self.storage.create_run(
             {
@@ -598,6 +616,7 @@ class RunManager:
                 "agent_id": agent_id,
                 "attempt_num": attempt_num,
                 "suite_id": config.suite_id,
+                "locked": int(config.locked),
                 "game": adapter.id,
                 "game_version": adapter.version,
                 "model_preset": config.model_preset,
@@ -617,6 +636,8 @@ class RunManager:
                         "model": model.model,
                         "model_override": config.model_override,
                         "provider": model.provider,
+                        "temperature": model.temperature,
+                        "max_tokens": model.max_tokens,
                         "base_url": model.base_url,
                         "base_url_override": config.base_url_override,
                         "thinking": model.default_thinking,
@@ -639,6 +660,7 @@ class RunManager:
         handle = LiveRunHandle(
             run_id=run_id,
             config=config,
+            model=model,
             agent_id=agent_id,
             attempt_num=attempt_num,
             resume=False,
@@ -659,7 +681,9 @@ class RunManager:
         row = self.storage.get_run(run_id)
         if not row:
             raise RuntimeError(f"Run '{run_id}' not found.")
-        if row["status"] in ("dead", "won"):
+        if row["locked"]:
+            raise RuntimeError("Benchmark runs cannot be resumed or extended")
+        if row["status"] in ("dead", "won", "left"):
             raise RuntimeError(f"Run '{run_id}' has already ended ({row['status']}).")
 
         adapter = get_adapter(row["game"])
@@ -748,7 +772,7 @@ class RunManager:
         auto_next_life: bool = False,
         max_lives: int = 0,
     ) -> dict:
-        suite_id = f"suite-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+        suite_id = f"suite-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:12]}"
         run_ids: list[str] = []
         agent_ids: list[str] = []
         errors: dict[str, str] = {}
@@ -786,14 +810,14 @@ class RunManager:
 
     def suspend_run(self, run_id: str) -> bool:
         h = self.get_handle(run_id)
-        if not h:
+        if not h or h.config.locked:
             return False
         h.request_suspend()
         return True
 
     def pause_run(self, run_id: str, paused: bool) -> bool:
         h = self.get_handle(run_id)
-        if not h:
+        if not h or h.config.locked:
             return False
         h.set_paused(paused)
         h.status = "paused" if paused else "running"
@@ -803,7 +827,7 @@ class RunManager:
 
     def send_manual_keys(self, run_id: str, keys: str) -> bool:
         h = self.get_handle(run_id)
-        if not h:
+        if not h or h.config.locked:
             return False
         h.enqueue_manual_keys(keys)
         return True
@@ -835,7 +859,7 @@ class RunManager:
         run_id = handle.run_id
         cfg = handle.config
         adapter = get_adapter(cfg.game)
-        model = cfg.resolve_model()
+        model = handle.model or cfg.resolve_model()
         run_dir = self.storage.run_dir(run_id)
         term: PtyTerminal | None = None
         llm: LLMClient | None = None
@@ -868,6 +892,7 @@ class RunManager:
 
             llm = LLMClient(model)
             llm.cache_key = run_id
+            llm.locked = cfg.locked
             handle.active_llm = llm
             system_prompt = (
                 SYSTEM_PROMPT.format(
@@ -877,6 +902,8 @@ class RunManager:
                 + AGENT_PROTOCOL.strip()
             )
 
+            if cfg.locked:
+                system_prompt += "\n" + LOCKED_PROTOCOL
             handle.status = "running"
             self.storage.update_run(run_id, status="running")
             self.broadcast({"type": "run_status", "run_id": run_id, "status": "running"})
@@ -954,6 +981,8 @@ class RunManager:
                 source="system",
             )
 
+            prior = self.storage.get_run(run_id) if handle.resume else {}
+            invalid_actions = prior.get("invalid_actions", 0)
             current_step = start_step
             for step in range(start_step + 1, cfg.max_steps + 1):
                 current_step = step
@@ -1024,7 +1053,7 @@ class RunManager:
                     and last_prompt_tokens >= cfg.compact_token_threshold
                     and len(history) > keep_msgs
                 )
-                if turn_trigger or token_trigger:
+                if model.provider != "baseline" and (turn_trigger or token_trigger):
                     history, compacted_summary, cinfo = compact_history(
                         llm=llm,
                         wiki=wiki,
@@ -1077,9 +1106,9 @@ class RunManager:
                 if no_effect_keys:
                     tried = ", ".join(repr(k) for k in no_effect_keys)
                     obs_parts.append(
-                        f"WARNING: These keys did NOTHING on this exact screen: {tried}. "
-                        "Do not send any of them again here. Read the screen for the key it actually asks for "
-                        "(see MENU HOTKEYS below if present) and send a different key."
+                        f"No visible change after these keys: {tried}. "
+                        "Check the current prompt and consider alternatives "
+                        "(see MENU HOTKEYS below if present)."
                     )
                 elif same_hash_streak >= 2:
                     obs_parts.append(
@@ -1104,11 +1133,14 @@ class RunManager:
                 call_messages = history + [user_msg]
 
                 try:
-                    decision = llm.complete(
-                        system_prompt=system_prompt,
-                        messages=call_messages,
-                        enable_thinking=model.default_thinking,
-                    )
+                    if model.provider == "baseline":
+                        decision = baseline_decision(model.model, step, cfg.extra["policy_seed"], snap.text)
+                    else:
+                        decision = llm.complete(
+                            system_prompt=system_prompt,
+                            messages=call_messages,
+                            enable_thinking=model.default_thinking,
+                        )
                 except Exception:
                     if handle.stop_event.is_set():
                         current_step = step - 1
@@ -1127,7 +1159,9 @@ class RunManager:
                 if decision.tok_per_s > 0:
                     tps_samples.append(decision.tok_per_s)
 
-                # Apply unbounded wiki operations (plus backwards-compat fallback for legacy scratchpad/notes)
+                # Reject a third consecutive wiki-only decision before applying its edits.
+                if not decision.keys and wiki_only_streak >= 2:
+                    decision.wiki_ops = None
                 wres = wiki.apply_ops(decision.wiki_ops)
                 if not decision.wiki_ops:
                     if decision.scratchpad_patch:
@@ -1157,7 +1191,12 @@ class RunManager:
 
                 # Allow up to 2 consecutive wiki-only turns (keys == "") so the agent can read pages before acting
                 is_wiki_only = (not decision.keys) and bool(decision.wiki_ops) and wiki_only_streak < 2
-                if is_wiki_only:
+                if not decision.keys and not is_wiki_only:
+                    invalid_actions += int(model.provider != "baseline")
+                    keys_to_send = ""
+                    post_snap, post_stats = snap, stats
+                    last_action_summary = "No keys sent. Send a valid keystroke."
+                elif is_wiki_only:
                     wiki_only_streak += 1
                     last_turn_was_wiki_only = True
                     post_snap = snap
@@ -1168,7 +1207,7 @@ class RunManager:
                     last_action_summary = f"Wiki turn (read={read_list}, updated={touched})"
                 else:
                     wiki_only_streak = 0
-                    keys_to_send = decision.keys if decision.keys else "<SPACE>"
+                    keys_to_send = decision.keys
                     term.send_keys(keys_to_send)
                     if cfg.step_delay_ms > 0:
                         time.sleep(cfg.step_delay_ms / 1000.0)
@@ -1213,6 +1252,11 @@ class RunManager:
                 self.storage.update_run(
                     run_id,
                     steps=step,
+                    keystrokes=prior.get("keystrokes", 0) + term.keys_sent,
+                    requests=prior.get("requests", 0) + llm.requests,
+                    recoveries=prior.get("recoveries", 0) + llm.recoveries,
+                    invalid_actions=invalid_actions,
+                    request_settings=json.dumps(llm.request_settings),
                     score=post_stats.score,
                     normalized_score=norm,
                     max_depth=post_stats.depth,
@@ -1263,7 +1307,11 @@ class RunManager:
 
             # Graceful save on suspend (e.g. Railway redeploy or admin Save & Suspend)
             saved_cleanly = False
-            if handle.suspend_event.is_set() and term is not None and term.is_alive():
+            if cfg.locked:
+                # Save macros send additional, unbudgeted input and can alter the result.
+                if prev_stats and prev_stats.phase == "left":
+                    term.drain(idle_timeout=0.2, max_wait=1.0)
+            elif handle.suspend_event.is_set() and term is not None and term.is_alive():
                 try:
                     saved_cleanly = adapter.save_and_quit(term, run_dir)
                 except Exception:
@@ -1288,17 +1336,22 @@ class RunManager:
 
             if final_stats.won:
                 final_status = "won"
+            elif final_stats.phase == "left":
+                final_status = "left"
             elif not final_stats.alive or final_stats.phase == "dead":
                 final_status = "dead"
             elif handle.suspend_event.is_set() and saved_cleanly:
                 final_status = "suspended"
             elif handle.stop_event.is_set():
                 final_status = "stopped"
+            elif not term.is_alive() and (cfg.locked or current_step < cfg.max_steps):
+                raise RuntimeError(f"Unclassified game exit (code {term.returncode()})")
             else:
                 final_status = "completed"
 
             # Give the agent one postmortem reflection turn to update its persistent wiki on death/win
-            if final_status in ("dead", "won") and not handle.stop_event.is_set() and llm is not None:
+            reflect = not cfg.locked or cfg.extra.get("training")
+            if reflect and final_status in ("dead", "won") and not handle.stop_event.is_set() and llm is not None:
                 try:
                     final_snap = term.snapshot() if term is not None else snap
                     refl = reflect_on_life(
@@ -1341,10 +1394,13 @@ class RunManager:
                 except Exception:
                     pass
 
+            handle.last_stats = final_stats.to_dict()
             handle.status = final_status
             self.storage.update_run(
                 run_id,
                 status=final_status,
+                requests=prior.get("requests", 0) + llm.requests,
+                request_settings=json.dumps(llm.request_settings),
                 finished_at=None if final_status == "suspended" else time.time(),
                 score=final_stats.score,
                 normalized_score=final_norm,
@@ -1387,7 +1443,7 @@ class RunManager:
             # Optional auto-respawn: if the agent died and auto_next_life is enabled within budget
             if final_status == "dead" and handle.agent_id and not handle.stop_event.is_set():
                 agent = self.storage.get_agent(handle.agent_id)
-                if agent and agent.get("auto_next_life"):
+                if not cfg.locked and agent and agent.get("auto_next_life"):
                     ml = int(agent.get("max_lives") or 0)
                     if ml == 0 or handle.attempt_num < ml:
                         aid = handle.agent_id
@@ -1407,6 +1463,8 @@ class RunManager:
                 status="error",
                 finished_at=time.time(),
                 error_message=str(exc)[:500],
+                **({"requests": llm.requests, "request_settings": json.dumps(llm.request_settings)}
+                   if cfg.locked and llm is not None else {}),
             )
             self.broadcast({"type": "run_error", "run_id": run_id, "error": str(exc)})
         finally:
