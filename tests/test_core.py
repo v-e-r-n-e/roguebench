@@ -401,6 +401,21 @@ def test_model_calls_wait_out_temporary_failures():
         ask(c)
     assert len(calls) > 2
 
+    # Stopping the run abandons a model call that is still thinking, so the game can be saved
+    c, calls = client_with([Reply(200, ok)])
+    slow_post = c.client.post
+
+    def thinking(url, headers, json):
+        time.sleep(5)
+        return slow_post(url, headers, json)
+
+    c.client.post = thinking
+    threading.Timer(0.2, c.close).start()
+    t = time.monotonic()
+    with pytest.raises(httpx.ReadError, match="abandoned"):
+        ask(c)
+    assert time.monotonic() - t < 1.5
+
     # Stopping the run ends a long wait straight away
     c, calls = client_with([Reply(502)], base=60, budget=600)
     threading.Timer(0.1, c.close).start()

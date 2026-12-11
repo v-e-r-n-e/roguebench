@@ -387,6 +387,31 @@ class LLMClient:
             return "minimal"
         return "none" if m.startswith("gpt-5.") else "low"
 
+    def _send(self, url: str, headers: dict, payload: dict) -> httpx.Response:
+        """One POST that stopping the run can abandon at once.
+
+        Closing the client doesn't interrupt a reply that is already arriving, and a thinking
+        model can take 40 s to answer: longer than a redeploy waits for runs to save their game.
+        So the request runs in its own thread, and a stop stops waiting for it."""
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def go() -> None:
+            try:
+                box["resp"] = self.client.post(url, headers=headers, json=payload)
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller below
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=go, name="llm-request", daemon=True).start()
+        while not done.wait(0.2):
+            if self._closed.is_set():
+                raise httpx.ReadError("the run was stopped; model call abandoned")
+        if "exc" in box:
+            raise box["exc"]
+        return box["resp"]
+
     def _post(self, url: str, headers: dict, payload: dict) -> httpx.Response:
         """POST, waiting out temporary failures with backoff (2, 4, 8, 16, then 30 s) for up
         to retry_budget_s before giving up with the last error."""
@@ -394,7 +419,7 @@ class LLMClient:
         attempt = 0
         while True:
             try:
-                resp = self.client.post(url, headers=headers, json=payload)
+                resp = self._send(url, headers, payload)
                 if resp.status_code < 400:
                     return resp
                 error = RuntimeError(f"HTTP {resp.status_code} ({self.spec.provider}): {_extract_http_error(resp)}")
