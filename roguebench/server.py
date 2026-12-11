@@ -13,6 +13,8 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from functools import lru_cache
+from html import escape
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from roguebench import social
 from roguebench.backup import BackupManager, build_backup_archive, list_r2_backups, r2_configured
 from roguebench.config import RunConfig, key_proxy, load_custom_models
 from roguebench.games import ADAPTERS, list_adapters
@@ -209,9 +212,47 @@ class ContinueRunRequest(BaseModel):
 # -------------------- Public Spectator Routes --------------------
 
 
-@app.get("/", response_class=HTMLResponse)
+def _arena(run: dict | None) -> HTMLResponse:
+    meta = social.metadata(run) if run else social.DEFAULT_META
+    head, delim, body = (STATIC_DIR / "index.html").read_text(encoding="utf-8").partition("<style>")
+    head = head.format(**{k: escape(v) for k, v in meta.items()})
+    return HTMLResponse(head + delim + body, headers={"Cache-Control": "no-cache"})
+
+
+def _shared_run(run_id: str) -> dict:
+    run = storage.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
 def index() -> HTMLResponse:
-    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+    # Old /#run/... URLs reach the server as /, with no fragment.
+    active = manager.active_runs()
+    return _arena(max(active, key=lambda r: r["created_at"], default=None))
+
+
+@app.api_route("/run/{run_id}", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
+def shared_run(run_id: str) -> HTMLResponse:
+    return _arena(_shared_run(run_id))
+
+
+@lru_cache(maxsize=32)
+def _render_run_card(run_id: str, updated_at: float) -> bytes:
+    # Cache on the real database revision, never on an arbitrary crawler query string.
+    run = _shared_run(run_id)
+    handle = manager.get_handle(run_id)
+    frame = handle.last_frame if handle else None
+    screen = frame.get("screen") if frame else storage.latest_screen(run_id)
+    return social.render_card(run, screen)
+
+
+@app.api_route("/run/{run_id}/card.png", methods=["GET", "HEAD"], include_in_schema=False)
+def run_card(run_id: str) -> Response:
+    run = _shared_run(run_id)
+    return Response(_render_run_card(run_id, run["updated_at"]), media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=10, must-revalidate"})
 
 
 @app.get("/admin", response_class=HTMLResponse)

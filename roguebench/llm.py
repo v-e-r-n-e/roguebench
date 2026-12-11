@@ -100,19 +100,19 @@ def screen_pixels(cols: int, rows: int, scale: float) -> tuple[int, int]:
     return round((9 * cols + 16) * scale), round((16 * rows + 16) * scale)
 
 
-def render_screen_png_b64(snap: ScreenSnapshot, scale: float = 1.0) -> str:
-    """Render a crisp 9x16 IBM VGA terminal screenshot as a compact base64 PNG for vision mode."""
+def render_terminal_image(cols: int, rows: int, rich_rows: list, cursor_x: int, cursor_y: int):
+    """Draw the same VGA terminal for model observations and public replay cards."""
     from PIL import Image, ImageDraw
 
     cw, ch = 9, 16
     pad = 8
-    img = Image.new("RGB", (snap.cols * cw + pad * 2, snap.rows * ch + pad * 2), (0, 0, 0))
+    img = Image.new("RGB", (cols * cw + pad * 2, rows * ch + pad * 2), (0, 0, 0))
     draw = ImageDraw.Draw(img)
     # 1-bit bitmap rasterization keeps the 9x16 VGA glyphs razor-sharp with zero blur
     draw.fontmode = "1"
     font = _load_terminal_font(16)
 
-    for y, spans in enumerate(snap.rich_rows):
+    for y, spans in enumerate(rich_rows):
         x_col = 0
         py = pad + y * ch
         for sp in spans:
@@ -135,11 +135,19 @@ def render_screen_png_b64(snap: ScreenSnapshot, scale: float = 1.0) -> str:
             x_col += len(txt)
 
     # Draw a crisp 2px underline cursor at (cursor_x, cursor_y)
-    if 0 <= snap.cursor_x < snap.cols and 0 <= snap.cursor_y < snap.rows:
-        cx = pad + snap.cursor_x * cw
-        cy = pad + snap.cursor_y * ch
+    if 0 <= cursor_x < cols and 0 <= cursor_y < rows:
+        cx = pad + cursor_x * cw
+        cy = pad + cursor_y * ch
         draw.rectangle([cx, cy + ch - 2, cx + cw - 1, cy + ch - 1], fill=(255, 255, 85))
 
+    return img
+
+
+def render_screen_png_b64(snap: ScreenSnapshot, scale: float = 1.0) -> str:
+    """Render a crisp 9x16 IBM VGA terminal screenshot as a compact base64 PNG for vision mode."""
+    from PIL import Image
+
+    img = render_terminal_image(snap.cols, snap.rows, snap.rich_rows, snap.cursor_x, snap.cursor_y)
     # Resize the entire raster, preserving the grid, cursor and outermost cells.
     size = screen_pixels(snap.cols, snap.rows, scale)
     if size != img.size:

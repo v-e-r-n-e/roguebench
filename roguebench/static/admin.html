@@ -823,14 +823,14 @@ $("launchBtn").onclick = async () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, game: games[0] }),
       });
-      showMsg(msg, "ok", `Started ${esc(r.run_id)}. <a href="/#run/${encodeURIComponent(r.run_id)}">Watch it live</a>`);
+      showMsg(msg, "ok", `Started ${esc(r.run_id)}. <a href="/run/${encodeURIComponent(r.run_id)}">Watch it live</a>`);
     } else {
       const r = await api("/api/suites", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, games }),
       });
-      showMsg(msg, "ok", `Started ${r.run_ids.length} runs in ${esc(r.suite_id)}. <a href="/#run/${encodeURIComponent(r.run_ids[0])}">Watch them live</a>`);
+      showMsg(msg, "ok", `Started ${r.run_ids.length} runs in ${esc(r.suite_id)}. <a href="/run/${encodeURIComponent(r.run_ids[0])}">Watch them live</a>`);
     }
     await refreshRuns();
   } catch (ex) {
@@ -877,7 +877,7 @@ function renderAgents() {
       </td>
       <td>
         <div class="row-actions">
-          ${watchId ? `<a class="btn btn-text" href="/#run/${encodeURIComponent(watchId)}">Watch</a>` : ""}
+          ${watchId ? `<a class="btn btn-text" href="/run/${encodeURIComponent(watchId)}">Watch</a>` : ""}
           ${a.active_run_id ? `<span class="st-running">Playing</span>` : `<button class="btn btn-text" type="button" data-action="next-life" data-id="${esc(a.id)}">Next life</button>`}
           <button class="btn btn-text danger" type="button" data-action="delete-agent" data-id="${esc(a.id)}">Delete</button>
         </div>
@@ -908,7 +908,7 @@ function renderActiveRuns() {
           <span>step ${esc(r.steps)}/${esc(r.max_steps)}</span>
         </div>
         <div class="active-actions">
-          <a class="btn btn-text" href="/#run/${encodeURIComponent(r.id)}">Watch</a>
+          <a class="btn btn-text" href="/run/${encodeURIComponent(r.id)}">Watch</a>
           <button class="btn" type="button" data-action="pause" data-id="${esc(r.id)}" data-status="${esc(r.status)}">${r.status === "paused" ? "Resume" : "Pause"}</button>
           <button class="btn btn-stop" type="button" data-action="stop" data-id="${esc(r.id)}">Stop</button>
         </div>
@@ -943,7 +943,7 @@ function renderAllRuns() {
       <td class="num">${esc(r.steps)}/${esc(r.max_steps)}</td>
       <td>
         <div class="row-actions">
-          <a class="btn btn-text" href="/#run/${encodeURIComponent(r.id)}">Watch</a>
+          <a class="btn btn-text" href="/run/${encodeURIComponent(r.id)}">Watch</a>
           ${r.resumable ? `<button class="btn btn-text" type="button" data-action="continue" data-id="${esc(r.id)}">Resume</button>` : ""}
           <button class="btn btn-text danger" type="button" data-action="delete" data-id="${esc(r.id)}">Delete</button>
         </div>
@@ -994,7 +994,7 @@ document.addEventListener("click", async (e) => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
-      showMsg($("launchMsg"), "ok", `Started Life #${esc(res.run?.attempt_num || "?")} (${esc(res.run_id)}). <a href="/#run/${encodeURIComponent(res.run_id)}">Watch live</a>`);
+      showMsg($("launchMsg"), "ok", `Started Life #${esc(res.run?.attempt_num || "?")} (${esc(res.run_id)}). <a href="/run/${encodeURIComponent(res.run_id)}">Watch live</a>`);
       await refreshRuns();
     } catch (ex) {
       alert(ex.message);

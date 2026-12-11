@@ -4,22 +4,23 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="color-scheme" content="dark" />
-<title>RogueBench — Classic Roguelike Benchmark</title>
-<meta name="description" content="Language models play the real terminal releases of ADOM, NetHack, Crawl, Brogue and Angband. Watch them live." />
+<title>{title}</title>
+<meta name="description" content="{description}" />
 <link rel="icon" type="image/png" href="/favicon.png" />
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content="RogueBench" />
-<meta property="og:title" content="RogueBench — Classic Roguelike Benchmark" />
-<meta property="og:description" content="Language models play the real terminal releases of ADOM, NetHack, Crawl, Brogue and Angband. Watch them live." />
-<meta property="og:url" content="https://roguebench.sh/" />
-<meta property="og:image" content="https://roguebench.sh/social-card.png" />
+<meta property="og:title" content="{title}" />
+<meta property="og:description" content="{description}" />
+<meta property="og:url" content="{url}" />
+<meta property="og:image" content="{image}" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
-<meta property="og:image:alt" content="RogueBench: a DOS-style screen with a model playing NetHack and explaining its move." />
+<meta property="og:image:alt" content="{alt}" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="RogueBench — Classic Roguelike Benchmark" />
-<meta name="twitter:description" content="Language models play the real terminal releases of ADOM, NetHack, Crawl, Brogue and Angband. Watch them live." />
-<meta name="twitter:image" content="https://roguebench.sh/social-card.png" />
+<meta name="twitter:title" content="{title}" />
+<meta name="twitter:description" content="{description}" />
+<meta name="twitter:image" content="{image}" />
+<meta name="twitter:image:alt" content="{alt}" />
 <style>
   /*
    * Typeface: "WebPlus IBM VGA 9x16" from The Ultimate Oldschool PC Font Pack
@@ -871,7 +872,7 @@
         <div class="stage-main">
           <div class="win double">
             <h1 class="win-label" id="stageTitle">Game</h1>
-            <span class="win-label bottom" id="stageMeta"><span id="stageMode"></span> <a id="btnCast" target="_blank" rel="noopener">Download .cast</a></span>
+            <span class="win-label bottom" id="stageMeta"><a id="shareRun" href="/" title="Copy a link with the latest game status">Copy link</a> <span id="stageMode"></span> <a id="btnCast" target="_blank" rel="noopener">Download .cast</a></span>
             <span class="win-label right" id="stageStatus"></span>
             <span class="win-label bottom right" id="stageGrid"></span>
             <div class="term-viewport" id="termViewport">
@@ -1350,8 +1351,8 @@ function setTab(view, updateHash = true) {
   });
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + view));
   if (updateHash) {
-    const target = view === "arena" && state.selectedRunId ? `#run/${encodeURIComponent(state.selectedRunId)}` : `#${view}`;
-    if (location.hash !== target) history.replaceState(null, "", target);
+    const target = view === "arena" && state.selectedRunId ? runPath(state.selectedRunId) : `/#${view}`;
+    if (location.pathname + location.search + location.hash !== target) history.replaceState(null, "", target);
   }
   renderKeyBar();
   if (view === "arena") requestAnimationFrame(() => { sizeArena(); fitStageTerminal(); fitWallScreens(); });
@@ -1388,7 +1389,7 @@ async function fetchJson(url, opts) {
 async function init() {
   state.meta = await fetchJson("/api/meta");
   renderKeyBar();
-  const initialHash = (location.hash || "").replace(/^#/, "");
+  const initialHash = location.hash.slice(1) || location.pathname.slice(1);
   await loadRuns(initialHash);
   if (initialHash === "leaderboard") {
     setTab("leaderboard", false);
@@ -1399,11 +1400,19 @@ async function init() {
   } else if (initialHash.startsWith("run/")) {
     const rid = decodeURIComponent(initialHash.slice(4));
     try {
-      await selectRun(rid, false);
+      await selectRun(rid, !!location.hash);
     } catch {}
   }
   connectWs();
 }
+
+// Same-document navigation from an old bookmark or an existing arena tab.
+window.addEventListener("hashchange", () => {
+  if (location.hash.startsWith("#run/")) {
+    setTab("arena", false);
+    selectRun(decodeURIComponent(location.hash.slice(5)));
+  }
+});
 
 async function loadRuns(initialHash = "") {
   if (typeof initialHash !== "string") initialHash = "";
@@ -1505,6 +1514,22 @@ function renderSessionStripAndWall() {
   }
 }
 
+function runPath(id) {
+  return `/run/${encodeURIComponent(id)}`;
+}
+
+$("shareRun").onclick = async event => {
+  event.preventDefault();
+  const link = event.currentTarget;
+  try {
+    await navigator.clipboard.writeText(link.href);
+    link.textContent = "Copied!";
+    setTimeout(() => { link.textContent = "Copy link"; }, 1600);
+  } catch {
+    window.prompt("Copy this run link", link.href);
+  }
+};
+
 async function selectRun(runId, updateHash = true) {
   stopPlayback();
   state.selectedRunId = runId;
@@ -1526,7 +1551,7 @@ async function selectRun(runId, updateHash = true) {
   $("arenaStage").style.display = "grid";
   sizeArena();
   if (updateHash && $("view-arena").classList.contains("active")) {
-    history.replaceState(null, "", `#run/${encodeURIComponent(runId)}`);
+    history.replaceState(null, "", runPath(runId));
   }
   renderSessionStripAndWall();
   renderStage();
@@ -1748,6 +1773,8 @@ function renderStage() {
   const mode = [run.thinking ? "thinking on" : "thinking off"];
   if (run.vision) mode.push("vision");
   $("stageMode").textContent = mode.join(", ");
+  // A fresh URL for each shareable state, even if a crawler cached the previous one.
+  $("shareRun").href = runPath(run.id) + `?v=${run.steps}-${run.status}`;
   $("btnCast").href = `/api/runs/${encodeURIComponent(run.id)}/cast`;
   $("btnCast").title = `Terminal recording of run ${run.id}`;
 

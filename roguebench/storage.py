@@ -328,6 +328,25 @@ class Storage:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def latest_screen(self, run_id: str) -> dict | None:
+        """Read a saved terminal without scanning an entire replay for a link preview."""
+        path = self.runs_dir / run_id / "trace.jsonl"
+        try:
+            with path.open("rb") as fp:
+                size = fp.seek(0, 2)
+                fp.seek(max(0, size - 512 * 1024))
+                lines = fp.read().splitlines()
+        except FileNotFoundError:
+            return None
+        for line in reversed(lines):
+            try:
+                frame = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue  # A concurrent write or a partial line at the start of the window.
+            if isinstance(frame, dict) and frame.get("screen"):
+                return frame["screen"]
+        return None
+
     def load_trace(self, run_id: str, offset: int = 0, limit: int = 2000) -> list[dict]:
         tp = self.trace_path(run_id)
         if not tp.exists():
