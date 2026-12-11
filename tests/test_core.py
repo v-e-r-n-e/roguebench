@@ -448,3 +448,24 @@ def test_local_cursor_grid_in_observation():
     assert "LOCAL VIEW AROUND CURSOR (72,7):" in obs
     assert "70 71 72 73 74" in obs
     assert "r07|" in obs and "@" in obs
+
+
+def test_render_screen_png_vga():
+    import base64
+    import io
+    from PIL import Image
+
+    from roguebench.llm import VGA_FONT_PATH, render_screen_png_b64
+
+    assert VGA_FONT_PATH.is_file()
+    rich = [[{"t": " " * 80}] for _ in range(25)]
+    rich[7] = [{"t": " " * 72}, {"t": "@", "fg": "yellow", "b": 1}, {"t": " " * 7}]
+    snap = ScreenSnapshot(
+        cols=80, rows=25, cursor_x=72, cursor_y=7,
+        lines=[" " * 80] * 25, rich_rows=rich, screen_hash="vga",
+    )
+    raw = base64.b64decode(render_screen_png_b64(snap))
+    img = Image.open(io.BytesIO(raw))
+    assert img.size == (80 * 9 + 16, 25 * 16 + 16)
+    # Cursor underline pixel at (72, 7) must be bright yellow
+    assert img.getpixel((8 + 72 * 9 + 4, 8 + 7 * 16 + 15)) == (255, 255, 85)

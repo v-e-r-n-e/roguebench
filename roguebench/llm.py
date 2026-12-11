@@ -8,6 +8,8 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,43 +18,120 @@ from roguebench.config import ModelSpec
 from roguebench.pty_term import ScreenSnapshot
 
 
-ANSI_PALETTE = {
-    "black": (20, 22, 28),
-    "red": (224, 92, 92),
-    "green": (98, 209, 122),
-    "brown": (219, 173, 86),
-    "yellow": (245, 215, 110),
-    "blue": (96, 152, 240),
-    "magenta": (204, 122, 232),
-    "cyan": (86, 209, 219),
-    "white": (220, 224, 232),
-    "default": (220, 224, 232),
+VGA_FONT_PATH = Path(__file__).resolve().parent / "static" / "ibm_vga_9x16.ttf"
+
+# Exact 16-colour VGA palette matching the web terminal in index.html
+VGA_FG: dict[str, tuple[int, int, int]] = {
+    "black": (85, 85, 85),
+    "brightblack": (85, 85, 85),
+    "red": (204, 34, 34),
+    "brightred": (255, 85, 85),
+    "green": (0, 170, 0),
+    "brightgreen": (85, 255, 85),
+    "brown": (170, 85, 0),
+    "brightbrown": (255, 255, 85),
+    "yellow": (170, 85, 0),
+    "brightyellow": (255, 255, 85),
+    "blue": (76, 92, 255),
+    "brightblue": (124, 136, 255),
+    "magenta": (187, 51, 187),
+    "brightmagenta": (255, 85, 255),
+    "cyan": (0, 170, 170),
+    "brightcyan": (85, 255, 255),
+    "white": (170, 170, 170),
+    "brightwhite": (255, 255, 255),
+    "default": (170, 170, 170),
+}
+
+VGA_BG: dict[str, tuple[int, int, int]] = {
+    "black": (0, 0, 0),
+    "brightblack": (85, 85, 85),
+    "red": (170, 0, 0),
+    "brightred": (255, 85, 85),
+    "green": (0, 170, 0),
+    "brightgreen": (85, 255, 85),
+    "brown": (170, 85, 0),
+    "brightbrown": (255, 255, 85),
+    "yellow": (170, 85, 0),
+    "brightyellow": (255, 255, 85),
+    "blue": (0, 0, 170),
+    "brightblue": (85, 85, 255),
+    "magenta": (170, 0, 170),
+    "brightmagenta": (255, 85, 255),
+    "cyan": (0, 170, 170),
+    "brightcyan": (85, 255, 255),
+    "white": (170, 170, 170),
+    "brightwhite": (255, 255, 255),
 }
 
 
-def render_screen_png_b64(snap: ScreenSnapshot) -> str:
-    """Render a terminal ScreenSnapshot to a compact base64 PNG for vision mode."""
-    from PIL import Image, ImageDraw, ImageFont
+def _vga_rgb(color: str | None, is_bg: bool = False, bold: bool = False) -> tuple[int, int, int] | None:
+    if not color:
+        return None
+    if len(color) == 6 and all(c in "0123456789abcdefABCDEF" for c in color):
+        return (int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16))
+    if is_bg:
+        return VGA_BG.get(color)
+    if bold and not color.startswith("bright"):
+        return VGA_FG.get("bright" + color) or VGA_FG.get(color)
+    return VGA_FG.get(color)
 
-    cw, ch = 8, 15
-    img = Image.new("RGB", (snap.cols * cw + 12, snap.rows * ch + 12), (14, 16, 20))
+
+@lru_cache(maxsize=4)
+def _load_terminal_font(px: int = 16):
+    from PIL import ImageFont
+
+    if VGA_FONT_PATH.is_file():
+        try:
+            return ImageFont.truetype(str(VGA_FONT_PATH), px)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size=px)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def render_screen_png_b64(snap: ScreenSnapshot) -> str:
+    """Render a crisp 9x16 IBM VGA terminal screenshot as a compact base64 PNG for vision mode."""
+    from PIL import Image, ImageDraw
+
+    cw, ch = 9, 16
+    pad = 8
+    img = Image.new("RGB", (snap.cols * cw + pad * 2, snap.rows * ch + pad * 2), (0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font = ImageFont.load_default()
+    # 1-bit bitmap rasterization keeps the 9x16 VGA glyphs razor-sharp with zero blur
+    draw.fontmode = "1"
+    font = _load_terminal_font(16)
+
     for y, spans in enumerate(snap.rich_rows):
         x_col = 0
+        py = pad + y * ch
         for sp in spans:
             txt = sp.get("t", "")
-            fg = ANSI_PALETTE.get(sp.get("fg", "default"), (220, 224, 232))
-            bg = ANSI_PALETTE.get(sp.get("bg", ""), None)
+            if not txt:
+                continue
+            bold = bool(sp.get("b"))
+            fg_raw = sp.get("fg")
+            bg_raw = sp.get("bg")
+            fg = _vga_rgb(fg_raw, is_bg=False, bold=bold) or ((255, 255, 255) if bold else (170, 170, 170))
+            bg = _vga_rgb(bg_raw, is_bg=True, bold=False)
             if sp.get("r"):
-                fg, bg = (14, 16, 20), fg
-            if bg is not None:
-                draw.rectangle(
-                    [6 + x_col * cw, 6 + y * ch, 6 + (x_col + len(txt)) * cw, 6 + (y + 1) * ch],
-                    fill=bg,
-                )
-            draw.text((6 + x_col * cw, 6 + y * ch), txt, fill=fg, font=font)
+                swapped_bg = _vga_rgb(fg_raw, is_bg=True) or (170, 170, 170)
+                swapped_fg = (0, 0, 0) if bg_raw == "black" else (_vga_rgb(bg_raw, is_bg=False) or (0, 0, 0))
+                fg, bg = swapped_fg, swapped_bg
+            px = pad + x_col * cw
+            if bg is not None and bg != (0, 0, 0):
+                draw.rectangle([px, py, px + len(txt) * cw - 1, py + ch - 1], fill=bg)
+            draw.text((px, py), txt, fill=fg, font=font)
             x_col += len(txt)
+
+    # Draw a crisp 2px underline cursor at (cursor_x, cursor_y)
+    if 0 <= snap.cursor_x < snap.cols and 0 <= snap.cursor_y < snap.rows:
+        cx = pad + snap.cursor_x * cw
+        cy = pad + snap.cursor_y * ch
+        draw.rectangle([cx, cy + ch - 2, cx + cw - 1, cy + ch - 1], fill=(255, 255, 85))
+
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii")
