@@ -1,4 +1,4 @@
-"""Live concurrent agent runner and event fan-out manager for RogueBench."""
+"""Live concurrent agent runner, persistent scratchpad, checkpointing, and graceful resume."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from roguebench.config import RunConfig
@@ -15,6 +16,92 @@ from roguebench.games import GameStats, get_adapter
 from roguebench.llm import LLMClient, render_screen_png_b64
 from roguebench.pty_term import PtyTerminal, ScreenSnapshot
 from roguebench.storage import Storage
+
+
+SCRATCHPAD_SECTIONS = ("goals", "controls", "map", "inventory", "journal")
+MAX_SCRATCHPAD_SECTION_CHARS = 900
+
+
+def merge_scratchpad(
+    current: dict[str, str],
+    patch: dict[str, str] | None,
+    legacy_notes: str | None = None,
+) -> dict[str, str]:
+    """Merge partial scratchpad updates without wiping untouched sections."""
+    updated = dict(current)
+    if patch:
+        for k, v in patch.items():
+            key = k if k in SCRATCHPAD_SECTIONS else "journal"
+            text = v.strip()[:MAX_SCRATCHPAD_SECTION_CHARS]
+            if text:
+                updated[key] = text
+            else:
+                updated.pop(key, None)
+    if legacy_notes and not patch:
+        updated["journal"] = legacy_notes.strip()[:MAX_SCRATCHPAD_SECTION_CHARS]
+    return updated
+
+
+def format_scratchpad(sp: dict[str, str]) -> str:
+    """Format persistent scratchpad sections into compact Markdown for the agent and UI."""
+    if not sp:
+        return ""
+    lines: list[str] = []
+    for sec in SCRATCHPAD_SECTIONS:
+        val = (sp.get(sec) or "").strip()
+        if val:
+            lines.append(f"[{sec}] {val}")
+    for k, val in sp.items():
+        if k not in SCRATCHPAD_SECTIONS and (val or "").strip():
+            lines.append(f"[{k}] {val.strip()}")
+    return "\n".join(lines)
+
+
+def save_scratchpad_files(run_dir: Path, sp: dict[str, str]) -> None:
+    try:
+        (run_dir / "scratchpad.json").write_text(json.dumps(sp, indent=2), encoding="utf-8")
+        md_parts = []
+        for sec in SCRATCHPAD_SECTIONS:
+            val = (sp.get(sec) or "").strip()
+            if val:
+                md_parts.append(f"## {sec}\n{val}\n")
+        (run_dir / "scratchpad.md").write_text("\n".join(md_parts), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_scratchpad_file(run_dir: Path) -> dict[str, str]:
+    p = run_dir / "scratchpad.json"
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if v}
+    except Exception:
+        pass
+    return {}
+
+
+def save_checkpoint(run_dir: Path, state: dict[str, Any]) -> None:
+    tmp = run_dir / "checkpoint.json.tmp"
+    dst = run_dir / "checkpoint.json"
+    try:
+        tmp.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(dst)
+    except OSError:
+        pass
+
+
+def load_checkpoint(run_dir: Path) -> dict[str, Any] | None:
+    p = run_dir / "checkpoint.json"
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 
 # The only instructions a model gets. Identical for every game: no per-game guides,
@@ -33,8 +120,14 @@ Respond with a single JSON object:
 {
   "thought": "1-2 concise sentences on what the screen shows and what you are doing next.",
   "keys": "<keystrokes to send>",
-  "notes": "Optional updated persistent memory for yourself. Omit or null if unchanged."
+  "scratchpad": {"goals": "...", "controls": "...", "map": "...", "inventory": "...", "journal": "..."}
 }
+
+PERSISTENT SCRATCHPAD RULES:
+- You have a persistent notebook saved across turns (and across restarts). It has five optional sections:
+  goals, controls, map, inventory, journal.
+- Omit "scratchpad" (or include ONLY the sections you want to update) — any section you omit is kept as-is!
+- Use "controls" to record keys/commands you confirmed work in this game, "map" for places/stairs/exits, "goals" for your current plan, "inventory" for items/gear, and "journal" for other notes.
 
 KEYSTROKE RULES:
 - Printable keys are sent as literal characters: letters (case-sensitive), digits and punctuation.
@@ -50,7 +143,9 @@ KEYSTROKE RULES:
 class LiveRunHandle:
     run_id: str
     config: RunConfig
+    resume: bool = False
     stop_event: threading.Event = field(default_factory=threading.Event)
+    suspend_event: threading.Event = field(default_factory=threading.Event)
     pause_event: threading.Event = field(default_factory=threading.Event)
     manual_queue: list[str] = field(default_factory=list)
     manual_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -60,6 +155,12 @@ class LiveRunHandle:
     status: str = "starting"
 
     def request_stop(self) -> None:
+        self.stop_event.set()
+        self.pause_event.clear()
+
+    def request_suspend(self) -> None:
+        """Gracefully save the game to disk so the run can resume after restart/redeploy."""
+        self.suspend_event.set()
         self.stop_event.set()
         self.pause_event.clear()
 
@@ -107,8 +208,6 @@ class RunManager:
         if loop is None or loop.is_closed():
             return
         # Encode once, here on the runner thread, and hand every viewer the same text.
-        # Encoding per viewer on the event loop made CPU grow with the audience.
-        # Same encoding as Starlette's send_json, so clients see identical bytes.
         text = json.dumps(event, separators=(",", ":"), ensure_ascii=False)
 
         def _dispatch() -> None:
@@ -144,6 +243,19 @@ class RunManager:
                 out.append(row)
         return out
 
+    def is_resumable(self, run_id: str) -> bool:
+        row = self.storage.get_run(run_id)
+        if not row:
+            return False
+        if row["status"] in ("starting", "running", "paused", "dead", "won"):
+            return False
+        try:
+            adapter = get_adapter(row["game"])
+        except ValueError:
+            return False
+        run_dir = self.storage.run_dir(run_id)
+        return adapter.has_save_file(run_dir)
+
     def start_run(self, config: RunConfig) -> str:
         adapter = get_adapter(config.game)
         if not adapter.is_installed():
@@ -171,25 +283,106 @@ class RunManager:
                         "game": config.game,
                         "model_preset": config.model_preset,
                         "model": model.model,
+                        "model_override": config.model_override,
                         "provider": model.provider,
                         "base_url": model.base_url,
+                        "base_url_override": config.base_url_override,
                         "thinking": model.default_thinking,
                         "vision": config.vision,
                         "max_steps": config.max_steps,
                         "seed": config.seed,
+                        "character_name": config.character_name,
+                        "step_delay_ms": config.step_delay_ms,
+                        "history_window": config.history_window,
                         "extra": config.extra,
                     }
                 ),
             }
         )
 
-        handle = LiveRunHandle(run_id=run_id, config=config)
+        handle = LiveRunHandle(run_id=run_id, config=config, resume=False)
         t = threading.Thread(target=self._run_worker, args=(handle,), name=f"run-{run_id}", daemon=True)
         handle.thread = t
         with self._lock:
             self._handles[run_id] = handle
         t.start()
         return run_id
+
+    def resume_run(self, run_id: str, extra_steps: int = 0) -> str:
+        """Resume a suspended/stopped/completed run from its saved game + checkpoint.json."""
+        existing = self.get_handle(run_id)
+        if existing and existing.thread and existing.thread.is_alive():
+            raise RuntimeError(f"Run '{run_id}' is already running.")
+
+        row = self.storage.get_run(run_id)
+        if not row:
+            raise RuntimeError(f"Run '{run_id}' not found.")
+        if row["status"] in ("dead", "won"):
+            raise RuntimeError(f"Run '{run_id}' has already ended ({row['status']}).")
+
+        adapter = get_adapter(row["game"])
+        if not adapter.is_installed():
+            raise RuntimeError(f"Game '{adapter.id}' is not installed on this host.")
+        run_dir = self.storage.run_dir(run_id)
+        if not adapter.has_save_file(run_dir):
+            raise RuntimeError(f"No native save file found for '{run_id}' — cannot resume.")
+
+        raw_cfg = {}
+        try:
+            raw_cfg = json.loads(row.get("config_json") or "{}")
+        except Exception:
+            pass
+
+        cur_steps = int(row.get("steps") or 0)
+        new_max_steps = max(int(row.get("max_steps") or 250), cur_steps + max(0, extra_steps))
+        if new_max_steps <= cur_steps:
+            new_max_steps = cur_steps + 250
+
+        cfg = RunConfig(
+            game=row["game"],
+            model_preset=row.get("model_preset") or raw_cfg.get("model_preset") or "llm-hub",
+            model_override=raw_cfg.get("model_override") or row.get("model_name"),
+            base_url_override=raw_cfg.get("base_url_override"),
+            enable_thinking=bool(row.get("thinking")),
+            vision=bool(row.get("vision")),
+            max_steps=new_max_steps,
+            seed=row.get("seed"),
+            character_name=raw_cfg.get("character_name") or "RogueBot",
+            step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
+            history_window=int(raw_cfg.get("history_window") or 16),
+            suite_id=row.get("suite_id"),
+            extra=raw_cfg.get("extra") or {},
+        )
+
+        self.storage.update_run(
+            run_id,
+            status="starting",
+            max_steps=new_max_steps,
+            finished_at=None,
+            error_message="",
+        )
+        handle = LiveRunHandle(run_id=run_id, config=cfg, resume=True)
+        t = threading.Thread(target=self._run_worker, args=(handle,), name=f"run-{run_id}", daemon=True)
+        handle.thread = t
+        with self._lock:
+            self._handles[run_id] = handle
+        t.start()
+        return run_id
+
+    def resume_suspended_runs(self) -> list[str]:
+        """Auto-resume runs cleanly suspended across a server restart/redeploy."""
+        resumed: list[str] = []
+        for row in self.storage.list_suspended_runs():
+            rid = row["id"]
+            try:
+                if self.is_resumable(rid):
+                    self.resume_run(rid)
+                    resumed.append(rid)
+                else:
+                    self.storage.update_run(rid, status="stopped")
+            except Exception:
+                self.storage.update_run(rid, status="stopped")
+        return resumed
 
     def launch_suite(
         self,
@@ -233,6 +426,13 @@ class RunManager:
         h.request_stop()
         return True
 
+    def suspend_run(self, run_id: str) -> bool:
+        h = self.get_handle(run_id)
+        if not h:
+            return False
+        h.request_suspend()
+        return True
+
     def pause_run(self, run_id: str, paused: bool) -> bool:
         h = self.get_handle(run_id)
         if not h:
@@ -250,11 +450,20 @@ class RunManager:
         h.enqueue_manual_keys(keys)
         return True
 
-    def shutdown_all(self) -> None:
+    def shutdown_all(self, save_for_resume: bool = True, join_timeout: float = 8.0) -> None:
         with self._lock:
             handles = list(self._handles.values())
-        for h in handles:
-            h.request_stop()
+        live = [h for h in handles if h.thread and h.thread.is_alive()]
+        for h in live:
+            if save_for_resume:
+                h.request_suspend()
+            else:
+                h.request_stop()
+        deadline = time.monotonic() + join_timeout
+        for h in live:
+            rem = max(0.1, deadline - time.monotonic())
+            if h.thread:
+                h.thread.join(timeout=rem)
 
     def _run_worker(self, handle: LiveRunHandle) -> None:
         run_id = handle.run_id
@@ -266,11 +475,13 @@ class RunManager:
         llm: LLMClient | None = None
 
         try:
+            ckpt = load_checkpoint(run_dir) if handle.resume else None
             launch = adapter.prepare_launch(
                 run_dir=run_dir,
                 character_name=cfg.character_name,
                 seed=cfg.seed,
                 extra=cfg.extra,
+                resume=handle.resume,
             )
             term = PtyTerminal(
                 cmd=launch.cmd,
@@ -279,11 +490,15 @@ class RunManager:
                 cwd=launch.cwd,
                 env=launch.env,
                 cast_path=run_dir / "session.cast",
+                append_cast=handle.resume,
             )
             term.start()
-            # Initial boot settle
             time.sleep(0.35)
             term.drain(idle_timeout=0.25, max_wait=2.0)
+
+            if handle.resume:
+                adapter.restore_on_launch(term, run_dir)
+                term.drain(idle_timeout=0.15, max_wait=1.0)
 
             llm = LLMClient(model)
             system_prompt = (
@@ -298,39 +513,60 @@ class RunManager:
             self.storage.update_run(run_id, status="running")
             self.broadcast({"type": "run_status", "run_id": run_id, "status": "running"})
 
-            history: list[dict] = []
-            agent_notes = ""
-            prev_stats: GameStats | None = None
-            last_hash = ""
-            same_hash_streak = 0
-            stuck_steps = 0
-            # Keys sent while this exact screen stayed unchanged, so the model stops cycling them.
-            no_effect_keys: list[str] = []
-            total_prompt_tok = 0
-            total_comp_tok = 0
-            latencies: list[int] = []
-            tps_samples: list[float] = []
-            last_action_summary = "Game started."
+            # Restore agent state from checkpoint if resuming
+            if ckpt:
+                start_step = int(ckpt.get("step", 0))
+                history: list[dict] = list(ckpt.get("history") or [])
+                scratchpad: dict[str, str] = dict(ckpt.get("scratchpad") or load_scratchpad_file(run_dir))
+                prev_raw = ckpt.get("prev_stats") or {}
+                prev_stats: GameStats | None = GameStats(**{k: prev_raw[k] for k in prev_raw if hasattr(GameStats, k)}) if prev_raw else None
+                last_hash = str(ckpt.get("last_hash") or "")
+                same_hash_streak = int(ckpt.get("same_hash_streak") or 0)
+                stuck_steps = int(ckpt.get("stuck_steps") or 0)
+                no_effect_keys: list[str] = list(ckpt.get("no_effect_keys") or [])
+                total_prompt_tok = int(ckpt.get("total_prompt_tok") or 0)
+                total_comp_tok = int(ckpt.get("total_comp_tok") or 0)
+                latencies: list[int] = list(ckpt.get("latencies") or [])
+                tps_samples: list[float] = list(ckpt.get("tps_samples") or [])
+                last_action_summary = "Session resumed from saved game after restart."
+            else:
+                start_step = 0
+                history = []
+                scratchpad = {}
+                prev_stats = None
+                last_hash = ""
+                same_hash_streak = 0
+                stuck_steps = 0
+                no_effect_keys = []
+                total_prompt_tok = 0
+                total_comp_tok = 0
+                latencies = []
+                tps_samples = []
+                last_action_summary = "Game started."
 
-            # Record initial frame (step 0)
+            agent_notes = format_scratchpad(scratchpad)
+
+            # Record initial / resumed frame
             snap = term.snapshot()
             stats = adapter.parse_screen(snap, prev_stats)
             prev_stats = stats
             self._emit_step(
                 handle=handle,
-                step=0,
+                step=start_step,
                 snap=snap,
                 stats=stats,
-                thought="Session booted.",
+                thought="Session resumed from save." if handle.resume else "Session booted.",
                 reasoning="",
                 keys="",
-                notes="",
+                notes=agent_notes,
                 latency_ms=0,
                 tok_per_s=0.0,
                 source="system",
             )
 
-            for step in range(1, cfg.max_steps + 1):
+            current_step = start_step
+            for step in range(start_step + 1, cfg.max_steps + 1):
+                current_step = step
                 if handle.stop_event.is_set():
                     break
 
@@ -389,7 +625,7 @@ class RunManager:
                     f"STEP {step}/{cfg.max_steps} | LAST ACTION: {last_action_summary}",
                 ]
                 if agent_notes:
-                    obs_parts.append(f"YOUR SAVED NOTES:\n{agent_notes}")
+                    obs_parts.append(f"YOUR PERSISTENT SCRATCHPAD:\n{agent_notes}")
                 if no_effect_keys:
                     tried = ", ".join(repr(k) for k in no_effect_keys)
                     obs_parts.append(
@@ -417,7 +653,6 @@ class RunManager:
                 else:
                     user_msg = {"role": "user", "content": user_text}
 
-                # Keep rolling window of recent turns for prefix-cache-friendly bounded context
                 max_msgs = max(4, cfg.history_window * 2)
                 if len(history) > max_msgs:
                     history = history[-max_msgs:]
@@ -430,15 +665,22 @@ class RunManager:
                     enable_thinking=model.default_thinking,
                 )
 
+                # Check if suspend/stop arrived while waiting on the LLM HTTP response
+                if handle.stop_event.is_set():
+                    current_step = step - 1
+                    break
+
                 total_prompt_tok += decision.prompt_tokens
                 total_comp_tok += decision.completion_tokens
                 latencies.append(decision.latency_ms)
                 if decision.tok_per_s > 0:
                     tps_samples.append(decision.tok_per_s)
-                if decision.notes is not None:
-                    agent_notes = decision.notes[:1200]
 
-                # Append compact text turn to history (strip image payloads from older turns)
+                if decision.scratchpad_patch or decision.notes is not None:
+                    scratchpad = merge_scratchpad(scratchpad, decision.scratchpad_patch, decision.notes)
+                    agent_notes = format_scratchpad(scratchpad)
+                    save_scratchpad_files(run_dir, scratchpad)
+
                 history.append({"role": "user", "content": f"Step {step} | {last_action_summary}"})
                 history.append(
                     {
@@ -504,8 +746,47 @@ class RunManager:
                     stuck_steps=stuck_steps,
                 )
 
+                # Persist lightweight checkpoint every turn so we can resume anytime
+                save_checkpoint(
+                    run_dir,
+                    {
+                        "step": step,
+                        "history": history[-max_msgs:],
+                        "scratchpad": scratchpad,
+                        "prev_stats": post_stats.to_dict(),
+                        "last_hash": post_snap.screen_hash,
+                        "same_hash_streak": same_hash_streak,
+                        "stuck_steps": stuck_steps,
+                        "no_effect_keys": no_effect_keys,
+                        "total_prompt_tok": total_prompt_tok,
+                        "total_comp_tok": total_comp_tok,
+                        "latencies": latencies[-200:],
+                        "tps_samples": tps_samples[-200:],
+                    },
+                )
+
                 if not term.is_alive() or not post_stats.alive or post_stats.won:
                     break
+
+            # Graceful save on suspend (e.g. Railway redeploy or admin Save & Suspend)
+            saved_cleanly = False
+            if handle.suspend_event.is_set() and term is not None and term.is_alive():
+                try:
+                    saved_cleanly = adapter.save_and_quit(term, run_dir)
+                except Exception:
+                    saved_cleanly = adapter.has_save_file(run_dir)
+            elif handle.stop_event.is_set() and term is not None and term.is_alive():
+                # Even on manual Stop, attempt a clean native save so the admin can resume later!
+                try:
+                    adapter.save_and_quit(term, run_dir)
+                except Exception:
+                    pass
+            elif not handle.stop_event.is_set() and term is not None and term.is_alive() and (prev_stats and prev_stats.alive and not prev_stats.won):
+                # Reached step budget while still alive: save cleanly so user can extend & resume!
+                try:
+                    adapter.save_and_quit(term, run_dir)
+                except Exception:
+                    pass
 
             # Finalize & parse postmortem
             final_stats = prev_stats or GameStats()
@@ -516,6 +797,8 @@ class RunManager:
                 final_status = "won"
             elif not final_stats.alive or final_stats.phase == "dead":
                 final_status = "dead"
+            elif handle.suspend_event.is_set() and saved_cleanly:
+                final_status = "suspended"
             elif handle.stop_event.is_set():
                 final_status = "stopped"
             else:
@@ -525,7 +808,7 @@ class RunManager:
             self.storage.update_run(
                 run_id,
                 status=final_status,
-                finished_at=time.time(),
+                finished_at=None if final_status == "suspended" else time.time(),
                 score=final_stats.score,
                 normalized_score=final_norm,
                 max_depth=final_stats.depth,
@@ -547,7 +830,7 @@ class RunManager:
                     "normalized_score": final_norm,
                 }
             )
-            if self.on_run_finished:
+            if self.on_run_finished and final_status != "suspended":
                 try:
                     self.on_run_finished(run_id, final_status)
                 except Exception:

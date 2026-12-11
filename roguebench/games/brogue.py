@@ -33,12 +33,16 @@ class BrogueAdapter(GameAdapter):
         character_name: str = "RogueBot",
         seed: int | None = None,
         extra: dict | None = None,
+        resume: bool = False,
     ) -> LaunchSpec:
         binary = self.find_binary()
         if not binary:
             raise FileNotFoundError("Brogue CE binary not found. Run scripts/install_games.sh first.")
 
-        if seed is not None:
+        saves = sorted(run_dir.glob("*.broguesave"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if resume and saves:
+            cmd = [str(binary), "-t", "-o", str(saves[0])]
+        elif seed is not None:
             cmd = [str(binary), "-t", "-s", str(seed)]
         else:
             cmd = [str(binary), "-t", "-n"]
@@ -50,6 +54,25 @@ class BrogueAdapter(GameAdapter):
             cols=self.cols,
             rows=self.rows,
         )
+
+    def has_save_file(self, run_dir: Path) -> bool:
+        return any(run_dir.glob("*.broguesave"))
+
+    def save_and_quit(self, term, run_dir: Path) -> bool:
+        import time
+
+        if not term.is_alive():
+            return self.has_save_file(run_dir)
+        for seq in ("<ESC>", "<SPACE>", "S", "<ENTER>", "<SPACE>"):
+            if not term.is_alive():
+                break
+            term.send_keys(seq, settle=0.14)
+            time.sleep(0.12)
+        deadline = time.monotonic() + 2.5
+        while term.is_alive() and time.monotonic() < deadline:
+            term.send_keys("<ENTER>", settle=0.08)
+            time.sleep(0.1)
+        return self.has_save_file(run_dir)
 
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(

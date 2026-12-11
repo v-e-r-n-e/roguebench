@@ -25,6 +25,40 @@ def test_pyte_rep_sequence():
     assert scr.display[1].rstrip() == "|         |"
 
 
+def test_persistent_scratchpad_merge_and_checkpoint(tmp_path):
+    from roguebench.llm import parse_agent_decision_full
+    from roguebench.runner import (
+        format_scratchpad,
+        load_checkpoint,
+        load_scratchpad_file,
+        merge_scratchpad,
+        save_checkpoint,
+        save_scratchpad_files,
+    )
+
+    k, t, n, patch = parse_agent_decision_full(
+        '{"thought":"Entering village","keys":">","scratchpad":{"goals":"Talk to elder","controls":"4/6/8/2 move"}}'
+    )
+    assert k == ">"
+    assert patch == {"goals": "Talk to elder", "controls": "4/6/8/2 move"}
+
+    sp = merge_scratchpad({}, patch, n)
+    sp = merge_scratchpad(sp, {"map": "Terinyo at (72,5)"}, None)
+    # Untouched sections must be preserved!
+    assert sp["goals"] == "Talk to elder"
+    assert sp["controls"] == "4/6/8/2 move"
+    assert sp["map"] == "Terinyo at (72,5)"
+    assert "[controls] 4/6/8/2 move" in format_scratchpad(sp)
+
+    save_scratchpad_files(tmp_path, sp)
+    assert load_scratchpad_file(tmp_path) == sp
+    assert (tmp_path / "scratchpad.md").exists()
+
+    save_checkpoint(tmp_path, {"step": 42, "scratchpad": sp})
+    loaded = load_checkpoint(tmp_path)
+    assert loaded["step"] == 42 and loaded["scratchpad"]["map"] == "Terinyo at (72,5)"
+
+
 def test_parse_agent_decision():
     k, t, n = parse_agent_decision('```json\n{"thought":"Move east","keys":"l","notes":"stairs at (10,5)"}\n```')
     assert k == "l"

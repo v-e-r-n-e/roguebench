@@ -75,12 +75,22 @@ def build_backup_archive(storage: Storage, out_path: Path) -> dict[str, Any]:
                 if not run_dir.is_dir():
                     continue
                 rid = run_dir.name
-                for fname in ("trace.jsonl", "session.cast"):
+                for fname in ("trace.jsonl", "session.cast", "checkpoint.json", "scratchpad.json", "scratchpad.md"):
                     p = run_dir / fname
                     if p.is_file() and not p.is_symlink():
                         included_files.append((p, f"runs/{rid}/{fname}"))
-                # Postmortems: ADOM .flg, NetHack xlogfile/logfile, DCSS morgue
-                for pattern in ("home/.adom.data/*.flg", "nhdir/xlogfile", "nhdir/logfile", "morgue/*.txt"):
+                # Postmortems and native game save files (for resuming runs after restore)
+                for pattern in (
+                    "home/.adom.data/*.flg",
+                    "home/.adom.data/savedg/*.svg",
+                    "nhdir/xlogfile",
+                    "nhdir/logfile",
+                    "nhdir/save/*",
+                    "morgue/*.txt",
+                    "saves/*.cs",
+                    "*.broguesave",
+                    "var_angband/save/*",
+                ):
                     for p in run_dir.glob(pattern):
                         if p.is_file() and not p.is_symlink():
                             rel = p.relative_to(run_dir)

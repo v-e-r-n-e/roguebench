@@ -46,6 +46,7 @@ class AdomAdapter(GameAdapter):
         character_name: str = "RogueBot",
         seed: int | None = None,
         extra: dict | None = None,
+        resume: bool = False,
     ) -> LaunchSpec:
         binary = self.find_binary()
         if not binary:
@@ -54,7 +55,9 @@ class AdomAdapter(GameAdapter):
         home_dir = run_dir / "home"
         adom_data = home_dir / ".adom.data"
         adom_data.mkdir(parents=True, exist_ok=True)
-        (adom_data / "adom.cfg").write_text(ADOM_CFG, encoding="utf-8")
+        cfg_path = adom_data / "adom.cfg"
+        if not cfg_path.exists():
+            cfg_path.write_text(ADOM_CFG, encoding="utf-8")
 
         return LaunchSpec(
             cmd=[str(binary)],
@@ -63,6 +66,54 @@ class AdomAdapter(GameAdapter):
             cols=self.cols,
             rows=self.rows,
         )
+
+    def has_save_file(self, run_dir: Path) -> bool:
+        savedg = run_dir / "home" / ".adom.data" / "savedg"
+        return savedg.exists() and any(savedg.glob("*.svg"))
+
+    def save_and_quit(self, term, run_dir: Path) -> bool:
+        import time
+
+        if not term.is_alive():
+            return self.has_save_file(run_dir)
+        # Clear any active look/menu modal, then invoke ADOM's Save ('S') and confirm ('y')
+        for seq in ("<ESC>", "Z", "<SPACE>", "S", "y", "<SPACE>", "<ENTER>"):
+            if not term.is_alive():
+                break
+            term.send_keys(seq, settle=0.12)
+            time.sleep(0.12)
+        deadline = time.monotonic() + 3.0
+        while term.is_alive() and time.monotonic() < deadline:
+            term.send_keys("<SPACE>", settle=0.08)
+            time.sleep(0.1)
+        return self.has_save_file(run_dir)
+
+    def restore_on_launch(self, term, run_dir: Path) -> None:
+        import time
+
+        if not self.has_save_file(run_dir):
+            return
+        # Navigate ADOM title -> randomized [X] Exit ad screen -> [l] load a saved game -> slot 'a'
+        for _ in range(20):
+            if not term.is_alive():
+                break
+            snap = term.snapshot()
+            txt = snap.text
+            if "DV/PV:" in txt and "H:" in txt:
+                break
+            lower = txt.lower()
+            m_exit = re.search(r"\[([A-Za-z])\]\s*Exit", txt)
+            if "play the game" in lower and "credits" in lower:
+                term.send_keys("P", settle=0.15)
+            elif m_exit:
+                term.send_keys(m_exit.group(1), settle=0.15)
+            elif "[l] load a saved game" in lower:
+                term.send_keys("l", settle=0.15)
+            elif "which character" in lower or "saved game" in lower or "[a]" in lower:
+                term.send_keys("a", settle=0.15)
+            else:
+                term.send_keys("<SPACE>", settle=0.15)
+            time.sleep(0.08)
 
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(

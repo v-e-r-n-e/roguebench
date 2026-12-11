@@ -568,6 +568,7 @@ const STATUS_LABELS = {
   starting: "Starting",
   running: "Playing",
   paused: "Paused",
+  suspended: "Saved (resumable)",
   dead: "Died",
   won: "Ascended",
   completed: "Used step budget",
@@ -857,6 +858,7 @@ function renderAllRuns() {
       <td>
         <div class="row-actions">
           <a class="btn btn-text" href="/#run/${encodeURIComponent(r.id)}">Watch</a>
+          ${r.resumable ? `<button class="btn btn-text" type="button" data-action="continue" data-id="${esc(r.id)}">Resume</button>` : ""}
           <button class="btn btn-text danger" type="button" data-action="delete" data-id="${esc(r.id)}">Delete</button>
         </div>
       </td>
@@ -888,6 +890,17 @@ document.addEventListener("click", async (e) => {
     await refreshRuns();
   } else if (action === "keys") {
     await sendKeys(id);
+  } else if (action === "continue") {
+    try {
+      await api(`/api/runs/${encodeURIComponent(id)}/continue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extra_steps: 250 }),
+      });
+      await refreshRuns();
+    } catch (ex) {
+      alert(ex.message);
+    }
   } else if (action === "delete") {
     if (!confirm(`Delete run ${id} and its recording permanently?`)) return;
     await api(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" });

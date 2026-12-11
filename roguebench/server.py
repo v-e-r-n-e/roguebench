@@ -119,9 +119,10 @@ def _require_admin(request: Request) -> None:
 async def lifespan(_app: FastAPI):
     manager.bind_loop(asyncio.get_running_loop())
     backups.start()
+    manager.resume_suspended_runs()
     yield
+    manager.shutdown_all(save_for_resume=True, join_timeout=8.0)
     backups.stop()
-    manager.shutdown_all()
 
 
 app = FastAPI(title="RogueBench", version="0.2.0", lifespan=lifespan)
@@ -168,6 +169,10 @@ class ManualKeysRequest(BaseModel):
     keys: str
 
 
+class ContinueRunRequest(BaseModel):
+    extra_steps: int = 0
+
+
 # -------------------- Public Spectator Routes --------------------
 
 
@@ -200,6 +205,7 @@ def get_runs(game: str | None = None, model: str | None = None, limit: int = 100
         h = manager.get_handle(r["id"])
         if h and h.last_frame:
             r["last_frame"] = h.last_frame
+        r["resumable"] = manager.is_resumable(r["id"])
     return {"runs": runs}
 
 
@@ -211,6 +217,7 @@ def get_run(run_id: str) -> dict:
     h = manager.get_handle(run_id)
     if h and h.last_frame:
         run["last_frame"] = h.last_frame
+    run["resumable"] = manager.is_resumable(run_id)
     return run
 
 
@@ -404,6 +411,23 @@ def create_suite(req: LaunchSuiteRequest, request: Request) -> dict:
 def stop_run(run_id: str, request: Request) -> dict:
     _require_admin(request)
     return {"stopped": manager.stop_run(run_id)}
+
+
+@app.post("/api/runs/{run_id}/suspend")
+def suspend_run(run_id: str, request: Request) -> dict:
+    _require_admin(request)
+    return {"suspended": manager.suspend_run(run_id)}
+
+
+@app.post("/api/runs/{run_id}/continue")
+def continue_run(run_id: str, request: Request, req: ContinueRunRequest | None = None) -> dict:
+    _require_admin(request)
+    try:
+        extra = max(0, min(5000, req.extra_steps)) if req else 0
+        rid = manager.resume_run(run_id, extra_steps=extra)
+        return {"run_id": rid, "run": storage.get_run(rid)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/runs/{run_id}/pause")

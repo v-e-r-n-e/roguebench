@@ -143,6 +143,13 @@ class Storage:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
+    def list_suspended_runs(self) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE status='suspended' ORDER BY created_at ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def load_trace(self, run_id: str, offset: int = 0, limit: int = 2000) -> list[dict]:
         tp = self.trace_path(run_id)
         if not tp.exists():

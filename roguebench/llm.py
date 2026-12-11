@@ -62,6 +62,7 @@ class AgentDecision:
     keys: str
     thought: str
     notes: str | None
+    scratchpad_patch: dict[str, str] | None
     reasoning: str
     raw_content: str
     latency_ms: int
@@ -73,15 +74,29 @@ class AgentDecision:
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
-def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
-    """Robustly parse {"thought": ..., "keys": ..., "notes": ...} from model output."""
+def _extract_scratchpad_patch(obj: dict) -> dict[str, str] | None:
+    sp = obj.get("scratchpad")
+    if not isinstance(sp, dict):
+        return None
+    patch: dict[str, str] = {}
+    for k, v in sp.items():
+        ks = str(k).strip().lower()
+        if not ks:
+            continue
+        if v is None:
+            continue
+        patch[ks] = str(v).strip()
+    return patch or None
+
+
+def parse_agent_decision_full(raw_text: str) -> tuple[str, str, str | None, dict[str, str] | None]:
+    """Robustly parse {"thought", "keys", "notes", "scratchpad"} from model output."""
     text = (raw_text or "").strip()
     candidates: list[str] = []
 
     m = JSON_BLOCK_RE.search(text)
     if m:
         candidates.append(m.group(1))
-    # Try first {...} span
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -95,7 +110,8 @@ def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
                 thought = str(obj.get("thought", "")).strip()
                 notes_val = obj.get("notes")
                 notes = str(notes_val).strip() if notes_val is not None and str(notes_val).strip() else None
-                return keys, thought, notes
+                patch = _extract_scratchpad_patch(obj)
+                return keys, thought, notes, patch
         except json.JSONDecodeError:
             pass
 
@@ -107,14 +123,19 @@ def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
         keys = bytes(km.group(1), "utf-8").decode("unicode_escape", errors="ignore")
         thought = bytes(tm.group(1), "utf-8").decode("unicode_escape", errors="ignore") if tm else text[:200]
         notes = bytes(nm.group(1), "utf-8").decode("unicode_escape", errors="ignore") if nm else None
-        return keys, thought, notes
+        return keys, thought, notes, None
 
-    # Last-resort fallback: look for KEYS: ... line
     lm = re.search(r"KEYS:\s*(.+)", text, re.IGNORECASE)
     if lm:
-        return lm.group(1).strip().strip("`'\""), text[:240], None
+        return lm.group(1).strip().strip("`'\""), text[:240], None, None
 
-    return "<SPACE>", f"[fallback parse] {text[:200]}", None
+    return "<SPACE>", f"[fallback parse] {text[:200]}", None, None
+
+
+def parse_agent_decision(raw_text: str) -> tuple[str, str, str | None]:
+    """Backwards-compatible 3-tuple wrapper."""
+    keys, thought, notes, _ = parse_agent_decision_full(raw_text)
+    return keys, thought, notes
 
 
 def _extract_http_error(resp: httpx.Response) -> str:
@@ -164,7 +185,7 @@ class LLMClient:
         latency_ms = int(elapsed_s * 1000)
         tok_per_s = round(c_tok / elapsed_s, 1) if c_tok > 0 else 0.0
 
-        keys, thought, notes = parse_agent_decision(raw_content)
+        keys, thought, notes, scratchpad_patch = parse_agent_decision_full(raw_content)
         # Keep key bursts bounded so an agent never spams 50 blind keys in a single turn
         if len(keys) > 24:
             keys = keys[:24]
@@ -173,6 +194,7 @@ class LLMClient:
             keys=keys,
             thought=thought,
             notes=notes,
+            scratchpad_patch=scratchpad_patch,
             reasoning=reasoning,
             raw_content=raw_content,
             latency_ms=latency_ms,

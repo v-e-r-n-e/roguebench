@@ -100,8 +100,21 @@ class GameAdapter(ABC):
         character_name: str = "RogueBot",
         seed: int | None = None,
         extra: dict | None = None,
+        resume: bool = False,
     ) -> LaunchSpec:
         """Create isolated game directories/configs and return PTY launch command."""
+
+    def has_save_file(self, run_dir: Path) -> bool:
+        """Return True if a native game save exists inside run_dir."""
+        return False
+
+    def save_and_quit(self, term, run_dir: Path) -> bool:
+        """Attempt to save the live game cleanly to disk and exit the process."""
+        return False
+
+    def restore_on_launch(self, term, run_dir: Path) -> None:
+        """Optional post-boot menu navigation to load a saved game on resume."""
+        return None
 
     @abstractmethod
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:

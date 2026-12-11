@@ -250,6 +250,7 @@ class PtyTerminal:
         cwd: Path | str | None = None,
         env: dict[str, str] | None = None,
         cast_path: Path | None = None,
+        append_cast: bool = False,
     ) -> None:
         self.cmd = cmd
         self.cols = cols
@@ -257,6 +258,8 @@ class PtyTerminal:
         self.cwd = str(cwd) if cwd else None
         self.env = env
         self.cast_path = cast_path
+        self.append_cast = append_cast
+        self._cast_time_offset = 0.0
 
         self.master_fd: int | None = None
         self.proc: subprocess.Popen | None = None
@@ -310,16 +313,30 @@ class PtyTerminal:
         if self.cast_path:
             import json
             self.cast_path.parent.mkdir(parents=True, exist_ok=True)
-            self._cast_fp = self.cast_path.open("w", encoding="utf-8")
-            header = {
-                "version": 2,
-                "width": self.cols,
-                "height": self.rows,
-                "timestamp": int(self._start_ts),
-                "env": {"TERM": "xterm-256color"},
-            }
-            self._cast_fp.write(json.dumps(header) + "\n")
-            self._cast_fp.flush()
+            if self.append_cast and self.cast_path.exists() and self.cast_path.stat().st_size > 0:
+                # Find last recorded timestamp so appended frames stay monotonic
+                try:
+                    last_line = ""
+                    with self.cast_path.open("r", encoding="utf-8") as rf:
+                        for ln in rf:
+                            if ln.strip():
+                                last_line = ln.strip()
+                    if last_line.startswith("["):
+                        self._cast_time_offset = float(json.loads(last_line)[0]) + 0.25
+                except Exception:
+                    self._cast_time_offset = 0.0
+                self._cast_fp = self.cast_path.open("a", encoding="utf-8")
+            else:
+                self._cast_fp = self.cast_path.open("w", encoding="utf-8")
+                header = {
+                    "version": 2,
+                    "width": self.cols,
+                    "height": self.rows,
+                    "timestamp": int(self._start_ts),
+                    "env": {"TERM": "xterm-256color"},
+                }
+                self._cast_fp.write(json.dumps(header) + "\n")
+                self._cast_fp.flush()
 
     def is_alive(self) -> bool:
         if self.proc is None:
@@ -385,7 +402,7 @@ class PtyTerminal:
             del self._raw_tail[:-16384]
         if self._cast_fp:
             import json
-            rel = round(time.time() - self._start_ts, 4)
+            rel = round(self._cast_time_offset + (time.time() - self._start_ts), 4)
             text = data.decode("utf-8", errors="replace")
             self._cast_fp.write(json.dumps([rel, "o", text]) + "\n")
             self._cast_fp.flush()

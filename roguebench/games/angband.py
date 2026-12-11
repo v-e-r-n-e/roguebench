@@ -56,6 +56,7 @@ class AngbandAdapter(GameAdapter):
         character_name: str = "RogueBot",
         seed: int | None = None,
         extra: dict | None = None,
+        resume: bool = False,
     ) -> LaunchSpec:
         binary = self.find_binary()
         if not binary:
@@ -69,7 +70,9 @@ class AngbandAdapter(GameAdapter):
         (var_dir / "panic").mkdir(parents=True, exist_ok=True)
         (var_dir / "archive").mkdir(parents=True, exist_ok=True)
 
-        cmd = [str(binary), "-mgcu", f"-u{character_name}", "-n"]
+        cmd = [str(binary), "-mgcu", f"-u{character_name}"]
+        if not (resume and self.has_save_file(run_dir)):
+            cmd.append("-n")
         share_dir = self._find_share_dir()
         cfg_dir = self._find_config_dir()
         if cfg_dir:
@@ -90,6 +93,28 @@ class AngbandAdapter(GameAdapter):
             cols=self.cols,
             rows=self.rows,
         )
+
+    def has_save_file(self, run_dir: Path) -> bool:
+        for base in (run_dir / "var_angband" / "save", run_dir / "user" / "save"):
+            if base.exists() and any(p.is_file() for p in base.iterdir()):
+                return True
+        return False
+
+    def save_and_quit(self, term, run_dir: Path) -> bool:
+        import time
+
+        if not term.is_alive():
+            return self.has_save_file(run_dir)
+        for seq in ("<ESC>", "<SPACE>", "<CTRL-X>", "<SPACE>"):
+            if not term.is_alive():
+                break
+            term.send_keys(seq, settle=0.14)
+            time.sleep(0.12)
+        deadline = time.monotonic() + 2.5
+        while term.is_alive() and time.monotonic() < deadline:
+            term.send_keys("<SPACE>", settle=0.08)
+            time.sleep(0.1)
+        return self.has_save_file(run_dir)
 
     def parse_screen(self, snap: ScreenSnapshot, prev: GameStats | None = None) -> GameStats:
         stats = GameStats(
