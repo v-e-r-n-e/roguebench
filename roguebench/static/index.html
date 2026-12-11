@@ -325,6 +325,12 @@
     flex-direction: column;
     min-width: 0;
   }
+  @media (min-width: 1221px) {
+    /* The arena is exactly the height left on screen (sizeArena sets it): the game
+       screen shrinks to fit, and the move and the notebook scroll inside it. */
+    .arena-stage { grid-template-rows: minmax(0, 1fr); }
+    .stage-main { min-height: 0; }
+  }
   @media (max-width: 1220px) {
     .arena-stage { grid-template-columns: minmax(0, 1fr); }
   }
@@ -435,9 +441,23 @@
 
   .move-win {
     flex: 1 1 auto;
-    min-height: 128px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
     margin-top: 8px;
   }
+  .move-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  /* "(more)" in the bottom border when the move runs past its panel, as the games say it */
+  .more-btn {
+    border: 0;
+    color: var(--white);
+    cursor: pointer;
+  }
+  .more-btn:hover { color: var(--yellow); }
   .move-win .prose { max-width: 88ch; }
 
   /* Right column: one window, three tabs in its top border */
@@ -879,16 +899,19 @@
           <section class="win move-win">
             <h2 class="win-label" id="moveTitle">Move</h2>
             <span class="win-label right" id="stageLatency"></span>
-            <div class="move-keys">
-              <span class="keycap" id="stageKeys" aria-label="Keys sent">—</span>
-              <span id="stageSource"></span>
+            <button class="win-label bottom right more-btn" type="button" id="moveMore" aria-label="Show more of this move"></button>
+            <div class="move-body">
+              <div class="move-keys">
+                <span class="keycap" id="stageKeys" aria-label="Keys sent">—</span>
+                <span id="stageSource"></span>
+              </div>
+              <p class="prose" id="stageThought">Waiting for the first turn.</p>
+              <div class="wiki-activity" id="stageWikiActivity" style="display:none;"></div>
+              <details class="thinking" id="reasonWrap" style="display:none;">
+                <summary>thinking trace</summary>
+                <div class="trace prose" id="stageReasoning"></div>
+              </details>
             </div>
-            <p class="prose" id="stageThought">Waiting for the first turn.</p>
-            <div class="wiki-activity" id="stageWikiActivity" style="display:none;"></div>
-            <details class="thinking" id="reasonWrap" style="display:none;">
-              <summary>thinking trace</summary>
-              <div class="trace prose" id="stageReasoning"></div>
-            </details>
           </section>
         </div>
 
@@ -1206,9 +1229,32 @@ const CELL_W = 9 / 16;
 function fitScreenFont(cols, rows, availW, availH) {
   const w = cols * CELL_W;
   for (const px of [32, 24, 16]) {
-    if (px * w <= availW && (!availH || px * rows <= availH)) return px;
+    const spare = px > 16 ? 80 : 0;
+    if (px * w <= availW && (!availH || px * rows + spare <= availH)) return px;
   }
-  return Math.max(5, Math.floor((availW / w) * 2) / 2);
+  const scale = Math.min(availW / w, availH ? availH / rows : Infinity);
+  return Math.max(8, Math.floor(scale * 2) / 2);
+}
+
+// The move panel keeps room for its keys and about two lines of the thought.
+const MOVE_MIN_H = 120;
+
+// Height left for the game screen when the arena has a fixed height (wide screens):
+// the stage minus the status line, lives, playback, a minimum move panel and the frame.
+function stageScreenHeight() {
+  const stage = $("arenaStage");
+  if (!stage.style.height) return null;
+  const main = stage.querySelector(".stage-main");
+  const gameWin = main.querySelector(".win.double");
+  let other = 0;
+  for (const el of main.children) {
+    if (el === gameWin || getComputedStyle(el).display === "none") continue;
+    other += el.classList.contains("move-win")
+      ? MOVE_MIN_H + parseFloat(getComputedStyle(el).marginTop || 0)
+      : el.offsetHeight;
+  }
+  const frame = gameWin.offsetHeight - $("termViewport").offsetHeight;
+  return main.clientHeight - other - frame;
 }
 
 function fitStageTerminal() {
@@ -1218,8 +1264,7 @@ function fitStageTerminal() {
   const cols = Number(pre.dataset.cols || 80);
   const rows = Number(pre.dataset.rows || 24);
   const availW = vp.clientWidth;
-  // Leave room below the screen for the status line, playback and the move.
-  const availH = Math.max(16 * rows, window.innerHeight - 416);
+  const availH = stageScreenHeight();
   let px = fitScreenFont(cols, rows, availW, availH);
   pre.style.fontSize = px + "px";
   // Verify against actual rendered glyph width (guards against subpixel rounding or fallback fonts)
@@ -1256,19 +1301,21 @@ function fitWallScreens() {
 }
 
 window.addEventListener("resize", () => {
+  sizeArena();
   fitStageTerminal();
   fitWallScreens();
-  sizeArena();
+  updateMoveMore();
 });
 
-// The arena reaches down to the key bar; the notebook scrolls inside that height.
+// On wide screens the arena is exactly as tall as the space down to the key bar, so the
+// page never scrolls; below 1221px the columns stack and the page scrolls as usual.
 function sizeArena() {
   const stage = $("arenaStage");
   if (!stage.offsetParent) return;
-  if (!matchMedia("(min-width: 1221px)").matches) { stage.style.minHeight = ""; return; }
+  if (!matchMedia("(min-width: 1221px)").matches) { stage.style.height = ""; return; }
   const top = stage.getBoundingClientRect().top + window.scrollY;
   const keybar = $("keyBar").offsetHeight || 0;
-  stage.style.minHeight = Math.max(0, Math.floor(window.innerHeight - top - keybar - 16)) + "px";
+  stage.style.height = Math.max(420, Math.floor(window.innerHeight - top - keybar - 16)) + "px";
 }
 
 function statusWord(st) {
@@ -1307,7 +1354,7 @@ function setTab(view, updateHash = true) {
     if (location.hash !== target) history.replaceState(null, "", target);
   }
   renderKeyBar();
-  if (view === "arena") requestAnimationFrame(() => { fitStageTerminal(); fitWallScreens(); sizeArena(); });
+  if (view === "arena") requestAnimationFrame(() => { sizeArena(); fitStageTerminal(); fitWallScreens(); });
   if (view === "agents") loadAgents();
   if (view === "leaderboard") loadLeaderboard();
   if (view === "history") loadRuns();
@@ -1766,6 +1813,11 @@ function renderStage() {
     $("stageSource").textContent =
       frame.source === "human" ? "Sent by a person" : (frame.source === "system" ? "System" : "Sent by the agent");
     $("stageThought").textContent = frame.thought || "No commentary on this step.";
+    // A new turn's move starts at the top of its panel
+    if (state.moveShownIdx !== state.viewIdx) {
+      document.querySelector(".move-body").scrollTop = 0;
+      state.moveShownIdx = state.viewIdx;
+    }
 
     const waEl = $("stageWikiActivity");
     const wa = frame.wiki_activity;
@@ -1819,7 +1871,20 @@ function renderStage() {
   });
   // While following a live run the newest turn is on top; don't pull a reader back up.
   if (!state.tailing) keepCurrentTurnVisible();
+  updateMoveMore();
 }
+
+function updateMoveMore() {
+  const body = document.querySelector(".move-body");
+  const hidden = body.scrollTop + body.clientHeight < body.scrollHeight - 2;
+  $("moveMore").textContent = hidden ? "(more)" : "";
+}
+document.querySelector(".move-body").addEventListener("scroll", updateMoveMore);
+$("reasonWrap").addEventListener("toggle", updateMoveMore);
+$("moveMore").addEventListener("click", () => {
+  const body = document.querySelector(".move-body");
+  body.scrollBy({ top: body.clientHeight - 20, behavior: "smooth" });
+});
 
 function keepCurrentTurnVisible() {
   const logEl = $("recentLog");
