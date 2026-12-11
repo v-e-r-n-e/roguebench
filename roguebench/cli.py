@@ -50,7 +50,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         base_url_override=args.base_url,
         provider_override=args.provider,
         enable_thinking=args.thinking,
-        vision=args.vision,
+        vision=args.vision, observation=args.observation, image_scale=args.image_scale,
+        history_window=args.history_window,
         max_steps=args.max_steps,
         seed=args.seed,
         step_delay_ms=args.delay_ms,
@@ -91,7 +92,8 @@ def cmd_bench(args: argparse.Namespace) -> None:
         game=games[0] if games else "", model_preset=args.preset,
         model_override=args.model, base_url_override=args.base_url,
         provider_override=args.provider, enable_thinking=args.thinking,
-        vision=args.vision, max_steps=args.max_steps, seed=args.seed,
+        vision=args.vision, observation=args.observation, image_scale=args.image_scale,
+        history_window=args.history_window, max_steps=args.max_steps, seed=args.seed,
     )
     try:
         result = run_suite(
@@ -130,6 +132,16 @@ def cmd_status(_args: argparse.Namespace) -> None:
         print(f"  [{mark:5}] {d['id']:<18} {d['model']} ({d['provider']})")
 
 
+def add_context_options(parser: argparse.ArgumentParser) -> None:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--vision", action="store_true", help="Legacy alias for --observation hybrid")
+    mode.add_argument("--observation", choices=("text", "image", "hybrid"),
+                      help="Current terminal as text (default), PNG only, or both")
+    parser.add_argument("--image-scale", type=float, default=1.0, help="PNG scale 0.5 to 3 (native 1)")
+    parser.add_argument("--history-window", type=int, default=16,
+                        help="Maximum prior decisions in the prompt (0 disables history)")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="roguebench", description="RogueBench: Classic Roguelike LLM Benchmark & Live Arena")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -147,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--base-url", default=None)
     p_run.add_argument("--provider", default=None)
     p_run.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
-    p_run.add_argument("--vision", action="store_true")
+    add_context_options(p_run)
     p_run.add_argument("--max-steps", type=int, default=200)
     p_run.add_argument("--seed", type=int, default=None)
     p_run.add_argument("--delay-ms", type=int, default=50)
@@ -160,7 +172,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--base-url", default=None)
     p_bench.add_argument("--provider", default=None)
     p_bench.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
-    p_bench.add_argument("--vision", action="store_true")
+    add_context_options(p_bench)
     p_bench.add_argument("--max-steps", type=int, default=300)
     p_bench.add_argument("--seed", type=int, default=42)
     p_bench.add_argument("--trials", type=int, default=1, help="Independent trials per game (1 is a pilot)")
@@ -182,7 +194,10 @@ def main(argv: list[str] | None = None) -> None:
     p_st.set_defaults(func=cmd_status)
 
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

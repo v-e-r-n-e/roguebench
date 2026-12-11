@@ -264,6 +264,21 @@ class RunConfig:
     suite_id: str | None = None
     locked: bool = False
     extra: dict = field(default_factory=dict)
+    observation: str | None = None
+    image_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.observation is None:
+            self.observation = "hybrid" if self.vision else "text"
+        if self.observation not in ("text", "image", "hybrid"):
+            raise ValueError("Choose text, image or hybrid observation")
+        if self.observation == "text" and (self.vision or self.image_scale != 1.0):
+            raise ValueError("Image options require image or hybrid observation")
+        self.vision = self.observation != "text"
+        if not 0.5 <= self.image_scale <= 3.0:
+            raise ValueError("Image scale must be between 0.5 and 3")
+        if self.history_window < 0:
+            raise ValueError("History window must be nonnegative")
 
     def resolve_model(self) -> ModelSpec:
         presets = load_custom_models()

@@ -3,6 +3,23 @@
 What RogueBench runs cost, how other benchmarks compare, and where to get cheaper tokens. The
 prices are list prices checked on 2026-12-11.
 
+## Screen and history measurements
+
+The local DeepSeek V4.1 Flash service reported the following prompt counts for eight saved ADOM 3.3.3 screens from run `adom-1211-150516-98dbb158fcc5`. The task was to read current HP, maximum HP, level and XP. A match required all four numbers. The counts include the same short question in each mode. One additional sampled screen lacked a visible status line and was skipped.
+
+| Screen input | Mean input tokens | Exact matches |
+|---|---:|---:|
+| Text | 474 | 8/8 |
+| PNG 368×208 | 242 | 6/8 |
+| PNG 552×312 | 242 | 4/8 |
+| PNG 736×416 | 242 | 8/8 |
+| PNG 1104×624 | 472 | 8/8 |
+| Text and PNG 736×416 | 666 | 8/8 |
+
+Native resolution worked best for this small reading test at the lowest observed image token count. Gameplay quality and other providers need separate evaluation.
+
+The original decision 300 used 40,865 input tokens. Reconstructing that decision with the saved actions and wiki, a 16-turn cap, and shorter prompts took 2,015 tokens in text mode or 1,342 in native image mode. The block eviction policy left 11 prior turns at that point. With an eight-turn cap the counts were 1,337 and 849. These are single-prompt measurements. A separate live 24-decision image pilot reached the overworld and used 20,348 input tokens in total.
+
 ## Where the money goes
 
 The context sent again on every step is almost the whole bill. Output and step count matter
@@ -13,8 +30,11 @@ tokens and got back 98K output tokens. That's about 66K tokens of input per step
 compaction threshold (500K tokens) was never reached and the whole history went with every
 step. Earlier runs compacted every 24 turns and sent about 2–3K tokens per step.
 
-**Two levers:**
-- **Prompt caching.** Between compactions the history only grows, so nearly all of each prompt
+**Controls for longer runs**
+
+The default history now holds at most 16 decisions. Larger windows trade more context for higher input counts. The following historical estimates describe runs before the window was enforced.
+
+- **Prompt caching.** Between history evictions or compactions the history only grows, so nearly all of each prompt
   can be billed as a cache read, at 5–10% of the input price. RogueBench has cached on every
   provider that supports it since `3661f27`; see [Providers](providers.md).
 - **The compaction threshold.** A lower threshold is cheaper but changes the benchmark: a model
@@ -54,7 +74,7 @@ Estimated cost per 10,000 steps, thinking off:
 
 | Compaction threshold | Sonnet 5.5 | Opus 5.5 |
 |---|---|---|
-| 500K tokens (the current default) | ~$320 | ~$650 |
+| 500K tokens (historical unbounded history) | ~$320 | ~$650 |
 | 100K | ~$125 | ~$250 |
 | 32K | ~$90 | ~$180 |
 

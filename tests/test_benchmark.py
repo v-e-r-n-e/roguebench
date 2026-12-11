@@ -195,3 +195,82 @@ def test_invalid_decision_consumes_budget_without_input(manager):
     assert trial["steps"] == trial["invalid_actions"] == 3
     assert trial["keystrokes"] == 0
     assert trial["normalized_score"] == 0
+
+
+@pytest.mark.parametrize("mode,scale,size", [
+    ("text", 1, None),
+    ("image", 0.5, (368, 208)),
+    ("image", 0.75, (552, 312)),
+    ("image", 1.0, (736, 416)),
+    ("hybrid", 1.5, (1104, 624)),
+    ("image", 2, (1472, 832)),
+])
+def test_observation_modes_and_scales(mode, scale, size):
+    import base64
+    import io
+
+    from PIL import Image
+    from roguebench.runner import game_prompt, screen_message
+
+    term = PtyTerminal(["true"], cols=80, rows=25)
+    term._feed(b"Top left\x1b[25;77HLast")
+    cfg = RunConfig(game="adom", observation=mode, image_scale=scale)
+    content = screen_message(cfg, term.snapshot(), "My notes")["content"]
+    if size:
+        assert len(content) == 2 and content[0]["text"].startswith("My notes")
+        img = Image.open(io.BytesIO(base64.b64decode(content[1]["image_url"]["url"].split(",")[1])))
+        assert img.size == size
+        # Both corners survive scaling.
+        assert img.crop((0, 0, size[0] // 2, size[1] // 2)).getbbox()
+        assert img.crop((size[0] // 2, size[1] // 2, *size)).getbbox()
+        content = content[0]["text"]
+    if mode == "image":
+        assert content == "My notes"
+        assert "MENU HOTKEYS" not in game_prompt(cfg)
+    else:
+        assert "Top left" in content and "Last" in content
+
+
+def test_image_history_stays_small_and_contains_no_screen_transcript(manager):
+    import dataclasses
+
+    cfg = RunConfig(game="brogue", seed=42, max_steps=6, observation="image", history_window=2)
+    terminal = PtyTerminal(["true"], cols=100, rows=34)
+    terminal._feed(b"Depth: 1")
+    prompts = []
+
+    def complete(system, messages, thinking, tokens):
+        prompts.append(messages)
+        terminal._feed(b"\rSecret status %d" % len(prompts))
+        return '{"keys":"h","thought":"moving"}', "", 5, 2
+
+    with patch("roguebench.runner.PtyTerminal.snapshot", side_effect=terminal.snapshot), \
+            patch.object(LLMClient, "_call_openai_compat", side_effect=complete):
+        result = run_suite(manager, ["brogue"], cfg, trials=1)
+        assert result["state"] == "pilot" and len(prompts) == 6
+        assert result["protocol"]["screen_pixels"]["brogue"] == (916, 560)
+        for prompt in prompts:
+            assert len(prompt) <= 5
+            assert all(isinstance(m["content"], str) for m in prompt[:-1])
+            assert "Secret status" not in str(prompt)
+            assert prompt[-1]["content"][-1]["type"] == "image_url"
+        prompts.clear()
+        no_history = dataclasses.replace(cfg, history_window=0)
+        other = run_suite(manager, ["brogue"], no_history, trials=1)
+        assert all(len(p) == 1 for p in prompts)
+        assert other["protocol_id"] != result["protocol_id"]
+        smaller = run_suite(manager, ["brogue"], dataclasses.replace(cfg, image_scale=0.75), trials=1)
+        assert smaller["protocol_id"] != result["protocol_id"]
+    run_id = other["trials"][0]["id"]
+    config = json.loads(manager.storage.get_run(run_id)["config_json"])
+    assert config["history_window"] == 0 and config["observation"] == "image"
+    assert json.loads((manager.storage.run_dir(run_id) / "checkpoint.json").read_text())["history"] == []
+
+
+def test_context_validation_and_legacy_vision():
+    assert RunConfig(game="adom", vision=True).observation == "hybrid"
+    assert RunConfig(game="adom").observation == "text"
+    for options in (dict(image_scale=0.5), dict(observation="image", image_scale=0),
+                    dict(history_window=-1), dict(observation="bad"), dict(vision=True, observation="text")):
+        with pytest.raises(ValueError):
+            RunConfig(game="adom", **options)

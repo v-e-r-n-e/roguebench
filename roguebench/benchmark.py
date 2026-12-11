@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Callable
 
 from roguebench.config import ROOT_DIR, RunConfig
 from roguebench.games import ADAPTERS, get_adapter
-from roguebench.llm import AgentDecision
+from roguebench.llm import AgentDecision, screen_pixels
 
 if TYPE_CHECKING:
     from roguebench.runner import RunManager
@@ -48,8 +48,6 @@ def binary_identity(game: str) -> dict:
 
 
 def harness_identity() -> dict:
-    from roguebench.runner import AGENT_PROTOCOL, LOCKED_PROTOCOL, SYSTEM_PROMPT
-
     root = Path(__file__).parent
     sources = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                for p in root.rglob("*.py")}
@@ -62,7 +60,6 @@ def harness_identity() -> dict:
         except (OSError, subprocess.CalledProcessError):
             pass
     return {"commit": revision, "source_sha256": digest(sources),
-            "prompt_sha256": digest([SYSTEM_PROMPT, AGENT_PROTOCOL, LOCKED_PROTOCOL]),
             "scoring": SCORING_VERSION}
 
 
@@ -110,6 +107,8 @@ def run_suite(manager: RunManager, games: list[str], cfg: RunConfig, trials: int
                         base_url="", api_key_env="", max_tokens=0, temperature=0)
     if cfg.vision and not model.supports_vision:
         raise ValueError("This preset does not support vision")
+    from roguebench.runner import game_prompt
+
     suite_id = "bench-" + uuid.uuid4().hex
     protocol = {
         **harness_identity(), "games": games, "binaries": {g: binary_identity(g) for g in games},
@@ -117,6 +116,11 @@ def run_suite(manager: RunManager, games: list[str], cfg: RunConfig, trials: int
         "track": "continual" if training_lives else "cold",
         "first_seed": cfg.seed, "seeded": [g for g in games if get_adapter(g).supports_seed],
         "thinking": model.default_thinking, "vision": cfg.vision, "max_keys": 3,
+        "prompt_sha256": digest({g: game_prompt(replace(cfg, game=g, locked=True)) for g in games}),
+        "observation": cfg.observation, "history_window": cfg.history_window,
+        "image_scale": cfg.image_scale if cfg.vision else None,
+        "screen_pixels": {g: screen_pixels(ADAPTERS[g].cols, ADAPTERS[g].rows, cfg.image_scale)
+                          for g in games} if cfg.vision else {},
         "step_delay_ms": cfg.step_delay_ms, "character_name": cfg.character_name,
         "compaction": [cfg.compact_every_turns, cfg.compact_token_threshold, cfg.compact_keep_recent],
     }

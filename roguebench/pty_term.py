@@ -509,7 +509,7 @@ class PtyTerminal:
                     and fg not in ("white", "default", "black")
                     and 1 <= y <= self.rows - 3
                 ):
-                    key = (fg + ("*" if bold else ""), ch)
+                    key = (("bright " if bold and not fg.startswith("bright") else "") + fg, ch)
                     coords = seen_colored.setdefault(key, [])
                     if len(coords) < 4:
                         coords.append((x, y))
@@ -561,7 +561,7 @@ class PtyTerminal:
             if len(coords) == 4 and len({y for _, y in coords}) == 1 and (coords[-1][0] - coords[0][0] <= 5):
                 continue
             coord_str = "/".join(f"({x},{y})" for x, y in coords[:3])
-            color_hints.append(f"{color} '{ch}'@{coord_str}")
+            color_hints.append(f"{color} '{ch}' at {coord_str}")
 
         digest = hashlib.sha1(
             repr((rich_rows, self.screen.cursor.x, self.screen.cursor.y, self.app_cursor_keys)).encode("utf-8")

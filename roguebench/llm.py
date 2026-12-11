@@ -94,7 +94,13 @@ def _load_terminal_font(px: int = 16):
         return ImageFont.load_default()
 
 
-def render_screen_png_b64(snap: ScreenSnapshot) -> str:
+def screen_pixels(cols: int, rows: int, scale: float) -> tuple[int, int]:
+    if not 0.5 <= scale <= 3.0:
+        raise ValueError("Image scale must be between 0.5 and 3")
+    return round((9 * cols + 16) * scale), round((16 * rows + 16) * scale)
+
+
+def render_screen_png_b64(snap: ScreenSnapshot, scale: float = 1.0) -> str:
     """Render a crisp 9x16 IBM VGA terminal screenshot as a compact base64 PNG for vision mode."""
     from PIL import Image, ImageDraw
 
@@ -134,6 +140,11 @@ def render_screen_png_b64(snap: ScreenSnapshot) -> str:
         cy = pad + snap.cursor_y * ch
         draw.rectangle([cx, cy + ch - 2, cx + cw - 1, cy + ch - 1], fill=(255, 255, 85))
 
+    # Resize the entire raster, preserving the grid, cursor and outermost cells.
+    size = screen_pixels(snap.cols, snap.rows, scale)
+    if size != img.size:
+        method = Image.Resampling.NEAREST if float(scale).is_integer() else Image.Resampling.LANCZOS
+        img = img.resize(size, method)
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii")

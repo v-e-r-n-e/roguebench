@@ -202,19 +202,14 @@ class AgentWiki:
 
     def build_prompt_context(self, opened_pages: dict[str, str] | None = None, missing_pages: list[str] | None = None) -> str:
         """Render compact wiki catalog + index.md (if present) + any pages the agent asked to read."""
-        pages = self.list_pages()
-        if not pages and not missing_pages:
-            return (
-                "YOUR WIKI (empty — unbounded Markdown pages; create any structure you like, "
-                "e.g. an 'index' page linking to pages for controls, places, items, quests, dangers)."
-            )
+        # The model only needs names to request a page. Avoid reading all page bodies
+        # and repeating previews, lengths and byte counts on every decision.
+        names = [p.relative_to(self.root).with_suffix("").as_posix()
+                 for p in sorted(self.root.rglob("*.md")) if p.is_file() and not p.is_symlink()]
+        if not names and not missing_pages and not opened_pages:
+            return "Wiki empty."
 
-        parts: list[str] = []
-        catalog_lines = []
-        for p in pages:
-            desc = f" — {p['preview']}" if p["preview"] else ""
-            catalog_lines.append(f"- [[{p['page']}]] ({p['lines']} lines, {p['bytes']} B){desc}")
-        parts.append("YOUR WIKI CATALOG:\n" + "\n".join(catalog_lines))
+        parts = ["YOUR WIKI CATALOG: " + ", ".join(names)]
 
         # Auto-pin index.md (if agent created one), soft-capped so a huge index never bloats every turn;
         # the page itself stays unbounded on disk and is shown in full if explicitly opened via wiki.read("index").

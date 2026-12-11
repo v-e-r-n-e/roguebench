@@ -14,13 +14,13 @@ import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from roguebench.backup import BackupManager, build_backup_archive, list_r2_backups, r2_configured
 from roguebench.config import RunConfig, key_proxy, load_custom_models
@@ -155,6 +155,9 @@ class StartRunRequest(BaseModel):
     provider_override: str | None = None
     enable_thinking: bool | None = None
     vision: bool = False
+    observation: Literal["text", "image", "hybrid"] | None = None
+    image_scale: float = Field(1.0, ge=0.5, le=3)
+    history_window: int = Field(16, ge=0)
     max_steps: int = 250
     seed: int | None = None
     character_name: str = "RogueBot"
@@ -174,6 +177,9 @@ class LaunchSuiteRequest(BaseModel):
     provider_override: str | None = None
     enable_thinking: bool | None = None
     vision: bool = False
+    observation: Literal["text", "image", "hybrid"] | None = None
+    image_scale: float = Field(1.0, ge=0.5, le=3)
+    history_window: int = Field(16, ge=0)
     max_steps: int = 250
     seed: int | None = 42
     agent_name: str | None = None
@@ -491,6 +497,9 @@ def create_run(req: StartRunRequest, request: Request) -> dict:
             provider_override=req.provider_override or None,
             enable_thinking=req.enable_thinking,
             vision=req.vision,
+            observation=req.observation,
+            image_scale=req.image_scale,
+            history_window=req.history_window,
             max_steps=max(1, min(5000, req.max_steps)),
             seed=req.seed,
             character_name=req.character_name or "RogueBot",
@@ -562,6 +571,9 @@ def create_suite(req: LaunchSuiteRequest, request: Request) -> dict:
         provider_override=req.provider_override or None,
         enable_thinking=req.enable_thinking,
         vision=req.vision,
+        observation=req.observation,
+        image_scale=req.image_scale,
+        history_window=req.history_window,
         max_steps=max(1, min(5000, req.max_steps)),
         seed=req.seed,
         agent_name=req.agent_name or None,

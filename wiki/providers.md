@@ -7,8 +7,8 @@ quirks that broke presets. Checked 2026-12-11.
 
 Every step's prompt has three parts:
 1. **The system prompt.** It never changes.
-2. **The history.** One short user and assistant pair per earlier step. It only grows, until
-   compaction replaces it with a summary.
+2. **The history.** One short user and assistant pair per recent step. It grows until
+   compaction or a window eviction changes the prefix. The default window keeps at most 16 pairs.
 3. **The new turn.** The step header, notes, warnings and the current screen. It changes every
    step.
 

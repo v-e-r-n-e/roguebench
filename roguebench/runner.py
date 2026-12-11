@@ -110,47 +110,63 @@ def load_checkpoint(run_dir: Path) -> dict[str, Any] | None:
 # keybinding lists or parsed stats, so the benchmark measures reading and playing the game.
 SYSTEM_PROMPT = """
 You are playing the roguelike {name} {version} in a text terminal {cols} columns wide and {rows} rows tall.
-Each turn you see the whole screen as text and choose the keys to press.
-
-GOAL: Start a new game and play it as well as you can: survive, gain experience, and get as deep as possible.
-Work out the game's menus, prompts and controls from what is on screen and from what you know about the game.
+Start a new game. Survive, gain experience and explore as deeply as possible.
+Infer controls from the terminal and what you know about the game. Answer active prompts first.
 """
 
 AGENT_PROTOCOL = """
-OUTPUT FORMAT (STRICT JSON ONLY — NO EXTRA PROSE OUTSIDE JSON):
-Keep internal reasoning concise so you always emit the final JSON object:
-{
-  "thought": "1-2 concise sentences on what the screen shows and what you are doing next.",
-  "keys": "<keystrokes to send, or \"\" if only reading/updating your wiki this turn>",
-  "wiki": {
-    "write": {"index": "# Index\\n- [[controls]]\\n- [[places/start]]"},
-    "append": {"controls": "- confirmed keybindings..."},
-    "read": ["controls"],
-    "delete": ["old_page"]
-  }
-}
+Return only valid JSON, for example {"thought":"Opening the menu.","keys":"m"}.
+Use one short sentence. Send one literal case-sensitive key or a short, certain sequence.
+Special keys: <ENTER> <SPACE> <ESC> <TAB> <BS> <UP> <DOWN> <LEFT> <RIGHT> <CTRL-X> (any letter) <F1>-<F8>.
+Check highlighted letters and prompts before repeating keys. An unchanged screen can hide progress.
 
-PERSISTENT WIKI RULES:
-- You have an unbounded persistent Markdown wiki saved across turns, compactions, and restarts.
-- In "wiki.write" and "wiki.append", each JSON key IS the actual page name/path (e.g. "index", "controls", "places/village", "items", "journal") and its string value is the Markdown content. Never use literal placeholder keys like "page_name" or "content".
-- Organize it however you want with flat names or nested folders and cross-reference pages with [[other_page]].
-- There is no size limit on pages or number of pages. Every turn you see your wiki catalog (all page names, sizes, and previews). If you create a page named "index", it is automatically pinned in your context every turn; any pages you request via "wiki.read" appear on the next turn.
-- Omit "wiki" (or omit unused subkeys) whenever you do not need to read or edit pages.
-- You may send "keys": "" with "wiki.read" to consult pages before acting (up to 2 consecutive wiki-only turns).
-
-KEYSTROKE RULES:
-- Printable keys are sent as literal characters: letters (case-sensitive), digits and punctuation.
-- Special keys use tokens: <ENTER>, <SPACE>, <ESC>, <TAB>, <BS>, <UP>, <DOWN>, <LEFT>, <RIGHT>, <CTRL-X> (any letter), <F1>-<F8>.
-- Prefer one key per turn, or a short sequence (2-3 keys) when you are certain of every step. Never send long blind chains.
-- If the screen is asking for something (a menu choice, more text to page through, a yes/no question, a direction, a name), answer that first.
-- Menus mark each option's key with a highlighted letter. Plain text hides the highlight, so the observation lists them under MENU HOTKEYS (e.g. 'O = Options'): send exactly that letter, matching its case.
-- An unchanged screen can hide game progress. Check prompts before repeating an action.
+Only recent decisions are kept. Save durable notes in your persistent Markdown wiki.
+Optional JSON field "wiki": {"write":{"index":"See [[places]]"},"append":{"places":"Town"},"read":["places"],"delete":["old"]}.
+Use actual page names and omit unused operations. The index is pinned. Requested pages appear next turn.
+You may use empty keys with wiki operations for up to two consecutive decisions.
 """
 
 LOCKED_PROTOCOL = (
     "At most three decoded keys per decision. Invalid decisions consume a step without input. "
     "A special key such as <RIGHT> counts as one key."
 )
+
+
+def game_prompt(cfg: RunConfig) -> str:
+    adapter = get_adapter(cfg.game)
+    intro = SYSTEM_PROMPT.format(name=adapter.name, version=adapter.version,
+                                 cols=adapter.cols, rows=adapter.rows)
+    view = {
+        "text": "Read the text grid and MENU HOTKEYS when present.",
+        "image": "Read the terminal screenshot. The yellow underline marks the cursor.",
+        "hybrid": "Use the text grid, MENU HOTKEYS and matching terminal screenshot.",
+    }[cfg.observation]
+    return "\n".join(part for part in (
+        intro.strip(), view, AGENT_PROTOCOL.strip(), LOCKED_PROTOCOL if cfg.locked else "",
+    ) if part)
+
+
+def screen_message(cfg: RunConfig, snap: ScreenSnapshot, context: str) -> dict:
+    """Send exactly one current screen, never images from earlier decisions."""
+    if cfg.observation != "image":
+        context += "\n\n" + snap.to_llm_observation()
+    if not cfg.vision:
+        return {"role": "user", "content": context}
+    png = render_screen_png_b64(snap, cfg.image_scale)
+    return {"role": "user", "content": [
+        {"type": "text", "text": context},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
+    ]}
+
+
+def trim_history(history: list[dict], window: int) -> None:
+    """Evict whole turns in blocks so the prompt prefix stays cacheable between evictions."""
+    if window == 0:
+        history.clear()
+    elif len(history) > 2 * window:
+        keep_turns = (window + 1) // 2
+        del history[:-2 * keep_turns]
+
 
 COMPACTION_SYSTEM_PROMPT = """
 You are compacting older conversation history for an agent playing a terminal roguelike.
@@ -197,6 +213,7 @@ def reflect_on_life(
     attempt_num: int,
     step: int,
     final_snap: ScreenSnapshot | None,
+    cfg: RunConfig | None = None,
 ) -> dict[str, Any]:
     """Give the agent one postmortem reflection turn to consolidate lessons into its wiki."""
     summary_lines = [
@@ -207,13 +224,17 @@ def reflect_on_life(
     if final_stats.cause_of_death:
         summary_lines.append(f"Cause of death: {final_stats.cause_of_death}")
     prompt_parts = ["\n".join(summary_lines), wiki.build_prompt_context()]
-    if final_snap is not None:
-        prompt_parts.append(final_snap.to_llm_observation())
-
     try:
+        context = "\n\n".join(prompt_parts)
+        msg = {"role": "user", "content": context}
+        if final_snap is not None:
+            if cfg:
+                msg = screen_message(cfg, final_snap, context)
+            else:
+                msg["content"] += "\n\n" + final_snap.to_llm_observation()
         raw, p_tok, c_tok = llm.complete_raw(
             system_prompt=POSTMORTEM_SYSTEM_PROMPT.strip(),
-            messages=[{"role": "user", "content": "\n\n".join(prompt_parts)}],
+            messages=[msg],
             enable_thinking=False,
             max_tokens=2048,
         )
@@ -517,6 +538,8 @@ class RunManager:
             "seed": config.seed,
             "character_name": config.character_name,
             "step_delay_ms": config.step_delay_ms,
+            "observation": config.observation,
+            "image_scale": config.image_scale,
             "history_window": config.history_window,
             "compact_every_turns": config.compact_every_turns,
             "compact_keep_recent": config.compact_keep_recent,
@@ -575,7 +598,12 @@ class RunManager:
             seed=seed if seed is not None else raw_cfg.get("seed"),
             character_name=raw_cfg.get("character_name") or "RogueBot",
             step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
-            history_window=int(raw_cfg.get("history_window") or 16),
+            observation=raw_cfg.get("observation"),
+            image_scale=float(raw_cfg.get("image_scale", 1.0)),
+            history_window=int(raw_cfg.get("history_window", 16)),
+            compact_every_turns=int(raw_cfg.get("compact_every_turns", 0)),
+            compact_keep_recent=int(raw_cfg.get("compact_keep_recent", 32)),
+            compact_token_threshold=int(raw_cfg.get("compact_token_threshold", 500_000)),
             agent_id=agent_id,
             agent_name=agent.get("name"),
             auto_next_life=bool(agent.get("auto_next_life")),
@@ -646,6 +674,8 @@ class RunManager:
                         "seed": config.seed,
                         "character_name": config.character_name,
                         "step_delay_ms": config.step_delay_ms,
+                        "observation": config.observation,
+                        "image_scale": config.image_scale,
                         "history_window": config.history_window,
                         "compact_every_turns": config.compact_every_turns,
                         "compact_keep_recent": config.compact_keep_recent,
@@ -715,7 +745,12 @@ class RunManager:
             seed=row.get("seed"),
             character_name=raw_cfg.get("character_name") or "RogueBot",
             step_delay_ms=int(raw_cfg.get("step_delay_ms") or 60),
-            history_window=int(raw_cfg.get("history_window") or 16),
+            observation=raw_cfg.get("observation"),
+            image_scale=float(raw_cfg.get("image_scale", 1.0)),
+            history_window=int(raw_cfg.get("history_window", 16)),
+            compact_every_turns=int(raw_cfg.get("compact_every_turns", 0)),
+            compact_keep_recent=int(raw_cfg.get("compact_keep_recent", 32)),
+            compact_token_threshold=int(raw_cfg.get("compact_token_threshold", 500_000)),
             agent_id=row.get("agent_id"),
             suite_id=row.get("suite_id"),
             extra=raw_cfg.get("extra") or {},
@@ -771,6 +806,9 @@ class RunManager:
         agent_name: str | None = None,
         auto_next_life: bool = False,
         max_lives: int = 0,
+        observation: str | None = None,
+        image_scale: float = 1.0,
+        history_window: int = 16,
     ) -> dict:
         suite_id = f"suite-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:12]}"
         run_ids: list[str] = []
@@ -786,6 +824,9 @@ class RunManager:
                     provider_override=provider_override,
                     enable_thinking=enable_thinking,
                     vision=vision,
+                    observation=observation,
+                    image_scale=image_scale,
+                    history_window=history_window,
                     max_steps=max_steps,
                     seed=seed,
                     agent_name=agent_name,
@@ -894,16 +935,7 @@ class RunManager:
             llm.cache_key = run_id
             llm.locked = cfg.locked
             handle.active_llm = llm
-            system_prompt = (
-                SYSTEM_PROMPT.format(
-                    name=adapter.name, version=adapter.version, cols=launch.cols, rows=launch.rows
-                ).strip()
-                + "\n\n"
-                + AGENT_PROTOCOL.strip()
-            )
-
-            if cfg.locked:
-                system_prompt += "\n" + LOCKED_PROTOCOL
+            system_prompt = game_prompt(cfg)
             handle.status = "running"
             self.storage.update_run(run_id, status="running")
             self.broadcast({"type": "run_status", "run_id": run_id, "status": "running"})
@@ -962,6 +994,8 @@ class RunManager:
                 last_action_summary = "Game started."
 
             agent_notes = wiki.render_ui_snapshot()
+
+            trim_history(history, cfg.history_window)
 
             # Record initial / resumed frame
             snap = term.snapshot()
@@ -1043,7 +1077,8 @@ class RunManager:
 
                 # Auto-compact older rolling history once prompt tokens hit threshold (default 500k)
                 # or if an explicit turn-count trigger (compact_every_turns > 0) was configured.
-                keep_msgs = max(2, cfg.compact_keep_recent * 2)
+                keep_recent = min(cfg.compact_keep_recent, max(1, cfg.history_window // 2))
+                keep_msgs = max(2, keep_recent * 2)
                 turn_trigger = (
                     cfg.compact_every_turns > 0
                     and len(history) >= max(keep_msgs + 4, cfg.compact_every_turns * 2)
@@ -1059,7 +1094,7 @@ class RunManager:
                         wiki=wiki,
                         history=history,
                         compacted_summary=compacted_summary,
-                        keep_recent=cfg.compact_keep_recent,
+                        keep_recent=keep_recent,
                         run_dir=run_dir,
                         step=step,
                     )
@@ -1104,32 +1139,17 @@ class RunManager:
                     obs_parts.append(f"EPISODE SUMMARY SO FAR (auto-compacted earlier turns):\n{compacted_summary}")
                 obs_parts.append(wiki.build_prompt_context(opened_pages, missing_pages))
                 if no_effect_keys:
-                    tried = ", ".join(repr(k) for k in no_effect_keys)
+                    tried = ", ".join(repr(k) for k in no_effect_keys[-8:])
                     obs_parts.append(
                         f"No visible change after these keys: {tried}. "
-                        "Check the current prompt and consider alternatives "
-                        "(see MENU HOTKEYS below if present)."
+                        "Check the current prompt and consider alternatives."
                     )
                 elif same_hash_streak >= 2:
                     obs_parts.append(
                         f"WARNING: Screen has been IDENTICAL for {same_hash_streak} consecutive turns! "
                         "Do NOT repeat the same key. Check for [more]/(y/n)/menu prompts, cursor position, or pick another direction/key."
                     )
-                obs_parts.append(snap.to_llm_observation())
-                user_text = "\n\n".join(obs_parts)
-
-                if cfg.vision and model.supports_vision:
-                    b64_png = render_screen_png_b64(snap)
-                    user_msg = {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": user_text},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
-                        ],
-                    }
-                else:
-                    user_msg = {"role": "user", "content": user_text}
-
+                user_msg = screen_message(cfg, snap, "\n\n".join(obs_parts))
                 call_messages = history + [user_msg]
 
                 try:
@@ -1178,16 +1198,18 @@ class RunManager:
                 missing_pages = wres["missing"]
                 agent_notes = wiki.render_ui_snapshot()
 
-                history.append({"role": "user", "content": f"Step {step} | {last_action_summary}"})
+                history.append({"role": "user", "content": f"{step} | {last_action_summary[:112]}"})
                 history.append(
                     {
                         "role": "assistant",
                         "content": json.dumps(
-                            {"thought": decision.thought, "keys": decision.keys},
+                            {"thought": decision.thought[:160], "keys": decision.keys},
                             separators=(",", ":"),
                         ),
                     }
                 )
+
+                trim_history(history, cfg.history_window)
 
                 # Allow up to 2 consecutive wiki-only turns (keys == "") so the agent can read pages before acting
                 is_wiki_only = (not decision.keys) and bool(decision.wiki_ops) and wiki_only_streak < 2
@@ -1216,14 +1238,15 @@ class RunManager:
                     post_snap = term.snapshot()
                     post_stats = adapter.parse_screen(post_snap, prev_stats)
                     prev_stats = post_stats
-                    diff_summary = _summarize_screen_diff(snap, post_snap)
                     if post_snap.screen_hash == snap.screen_hash:
                         if keys_to_send not in no_effect_keys:
                             no_effect_keys.append(keys_to_send)
                         last_action_summary = f"Sent keys {keys_to_send!r}; the screen did not change"
                     else:
                         no_effect_keys = []
-                        last_action_summary = f"Sent keys {keys_to_send!r} -> {diff_summary}"
+                        last_action_summary = f"Sent keys {keys_to_send!r}"
+                        if cfg.observation != "image":
+                            last_action_summary += " -> " + _summarize_screen_diff(snap, post_snap)
 
                 wiki_activity = None
                 if wres["written"] or wres["appended"] or wres["deleted"] or opened_pages:
@@ -1362,6 +1385,7 @@ class RunManager:
                         attempt_num=handle.attempt_num,
                         step=current_step,
                         final_snap=final_snap,
+                        cfg=cfg,
                     )
                     total_prompt_tok += int(refl.get("prompt_tokens") or 0)
                     total_comp_tok += int(refl.get("completion_tokens") or 0)

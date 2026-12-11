@@ -10,8 +10,10 @@ the game's name and version, the terminal size, the goal and the reply format. T
 per-game guides, keybinding cheat sheets or parsed status lines. Each step adds:
 - the screen;
 - the model's own notes;
-- which keys did nothing on this screen;
-- any highlighted menu hotkeys.
+- keys that caused no visible change;
+- highlighted menu hotkeys in text and hybrid mode.
+
+Image mode supplies only a PNG for the terminal. The model reads highlighted keys from that image.
 
 Game adapters read the screen for scoring and for ending runs, but none of that reaches the
 model. A test fails if any game gets its own instructions again.
@@ -53,8 +55,7 @@ the cave the median step was 8.9 seconds, against under 3 seconds earlier in the
 
 **Two causes:**
 
-1. **A notation bug invented items.** This is a harness bug, and it misleads every model in
-   every game.
+1. **A notation bug invented items.** The old color hints could mislead models in any game.
    - Besides the screen, each step lists coloured cells in the form `brown* '@'@(76,10)`,
      where `*` means bold.
    - The model read that as "a brown `*` item at (76,10)". On ADOM's map `*` really is a
@@ -62,11 +63,7 @@ the cave the median step was 8.9 seconds, against under 3 seconds earlier in the
      the model's own `@`.
    - Steps 767–769 went to picking up this phantom item and wondering whether the missing
      stairs were under it. The same misreading appears at step 430.
-   - The format is built in `PtyTerminal` in
-     [`roguebench/pty_term.py`](../roguebench/pty_term.py): `color_hints.append(f"{color}
-     '{ch}'@{coord_str}")`, where `color` already ends in `*` when bold.
-   - The fix is to write it unambiguously, for example `bright brown '@' at (76,10)`.
-     **Not yet fixed.**
+   - [The terminal parser](../roguebench/pty_term.py) now writes `bright brown '@' at (76,10)`.
 2. **It forgets its own conclusions.** This is mostly the model's own weakness, which the
    benchmark should show.
    - Each step, the model sees the screen, its notes, and a one-line summary of each earlier

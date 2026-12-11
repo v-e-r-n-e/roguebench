@@ -55,6 +55,26 @@ Open `http://<host>:8788` in your browser to launch single runs or a full 5-game
 .venv/bin/roguebench export --out ./export
 ```
 
+### Screen input and memory
+
+Both `run` and `bench` accept these options. For a vision-capable preset, try the native screenshot first.
+
+```bash
+.venv/bin/roguebench bench --games adom --preset ds41-flash --observation image --image-scale 1 --history-window 16
+```
+
+| Option | Behavior |
+|---|---|
+| `--observation text` | Default. Text grid with cursor, hotkeys and color hints. |
+| `--observation image` | One PNG of the current terminal. No text grid, extracted hotkeys, color hints or text diffs. Instructions, recent decisions and wiki notes remain text. |
+| `--observation hybrid` | Text grid and PNG. The existing `--vision` flag selects this mode. |
+| `--image-scale` | 0.5–3, default 1. ADOM renders at 736×416 by default. Scaling preserves the entire terminal. |
+| `--history-window` | Maximum prior decisions, default 16. Use 0 to keep only the current turn, last-action feedback and wiki. |
+
+When the history exceeds its limit, the runner keeps the newest half of the window. This preserves a reusable prompt prefix for several steps. The replay still retains every action. The model can request full wiki pages, so a large read can still increase input size. Only the latest screenshot is sent.
+
+The API accepts `observation`, `image_scale` and `history_window` on runs and suites. Registered comparisons separate these settings. See the [ADOM measurements](wiki/costs.md#screen-and-history-measurements) before choosing a resolution.
+
 ### Benchmark protocol
 
 Use `bench` for registered trials. A single trial is an unranked pilot. CLI `run`, interactive server runs, web-launched suites and legacy data remain exploratory and are excluded from the benchmark leaderboard.
